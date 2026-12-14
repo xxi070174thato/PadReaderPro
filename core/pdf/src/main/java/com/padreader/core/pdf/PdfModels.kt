@@ -17,6 +17,7 @@ interface PdfDocumentEngine : AutoCloseable {
     suspend fun renderTile(pageIndex: Int, region: RectF, scale: Float): Bitmap
     suspend fun extractChars(pageIndex: Int): List<PdfCharBox>
     suspend fun extractImageRects(pageIndex: Int): List<RectF>
+    suspend fun extractImages(pageIndex: Int): List<ByteArray>
     suspend fun getOutline(): List<PdfOutlineNode>
     suspend fun search(query: String): List<PdfSearchHit>
 }

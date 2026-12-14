@@ -23,19 +23,26 @@ object SmartTypesetter {
         RegexOption.IGNORE_CASE
     )
 
-    fun cleanParagraphs(paragraphs: List<EditableParagraph>): List<EditableParagraph> {
+    fun cleanParagraphs(
+        paragraphs: List<EditableParagraph>,
+        fromPdf: Boolean = false
+    ): List<EditableParagraph> {
         val cleaned = paragraphs
             .map {
                 if (it.text.trim().startsWith("[[IMG:")) it
                 else it.copy(text = cleanText(it.text, it.headingLevel > 0))
             }
-            .filter { it.text.isNotBlank() && !pageNumberRegex.matches(it.text.trim()) }
+            .filter {
+                it.text.isNotBlank() &&
+                    !(fromPdf && pageNumberRegex.matches(it.text.trim()))
+            }
 
         val result = mutableListOf<EditableParagraph>()
         for (para in cleaned) {
             val prev = result.lastOrNull()
             when {
-                prev != null && prev.text == para.text && prev.pageIndex == para.pageIndex -> {
+                fromPdf && prev != null && prev.text == para.text &&
+                    prev.pageIndex == para.pageIndex -> {
                     // Duplicate paragraph from double extraction: drop it.
                 }
                 prev != null && shouldMergeAcrossBreak(prev, para) -> {
@@ -103,11 +110,23 @@ object SmartTypesetter {
         }
 
         // Line-break hyphenation artefacts: "pro- ud" / "pro -ud" -> "proud".
-        text = text.replace(Regex("(?<=[a-z])-\\s+(?=[a-z])"), "")
+        text = text.replace(Regex("(?<=[a-z])-\\s+(?!(?:and|or|to)\\b)(?=[a-z])"), "")
 
         // No space before punctuation; one space after English punctuation.
+        // URLs, emails, domains, filenames and abbreviations are protected
+        // first so "www.example.com" / "e.g." / "Node.js" stay intact.
+        val protectedTokens = mutableListOf<String>()
+        text = text.replace(
+            Regex("\\S*(?:://|@)\\S*|\\b\\w+(?:\\.\\w+)+\\b|\\b(?:e\\.g|i\\.e|etc|Mr|Mrs|Ms|Dr|vs)\\.")
+        ) { m ->
+            protectedTokens.add(m.value)
+            "\uE000${protectedTokens.lastIndex}\uE001"
+        }
         text = text.replace(Regex("\\s+([,.!?;:%])"), "$1")
-        text = text.replace(Regex("([,.!?;:])(?=[A-Za-z])"), "$1 ")
+        text = text.replace(Regex("(?<=[A-Za-z])([,.!?;:])(?=[A-Za-z])"), "$1 ")
+        text = text.replace(Regex("\uE000(\\d+)\uE001")) { m ->
+            protectedTokens[m.groupValues[1].toInt()]
+        }
         // Decimal points and initials stay tight: "3. 14" -> "3.14" is wrong to
         // force, but "Mr. and" above is right; only repair digit.digit.
         text = text.replace(Regex("(\\d)\\.\\s+(\\d)"), "$1.$2")

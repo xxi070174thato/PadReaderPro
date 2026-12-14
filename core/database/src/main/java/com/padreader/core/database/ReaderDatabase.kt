@@ -9,8 +9,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [BookEntity::class, BookmarkEntity::class, ReflowCacheEntity::class, HighlightEntity::class, AnnotationEntity::class, VocabEntity::class, ReadingStatEntity::class],
-    version = 3,
-    exportSchema = false
+    version = 4,
+    exportSchema = true
 )
 abstract class ReaderDatabase : RoomDatabase() {
     abstract fun readerDao(): ReaderDao
@@ -46,6 +46,33 @@ abstract class ReaderDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN contentHash TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE books ADD COLUMN locatorParagraphId TEXT")
+                db.execSQL("ALTER TABLE books ADD COLUMN locatorOffset INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS reflow_cache_new (" +
+                        "bookId TEXT NOT NULL, pageIndex INTEGER NOT NULL, " +
+                        "chunkIndex INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL, " +
+                        "blocksJson TEXT NOT NULL, confidence REAL NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "PRIMARY KEY(bookId, pageIndex, chunkIndex, mode))"
+                )
+                db.execSQL(
+                    "INSERT OR REPLACE INTO reflow_cache_new " +
+                        "(bookId, pageIndex, chunkIndex, mode, blocksJson, confidence, updatedAt) " +
+                        "SELECT bookId, pageIndex, 0, mode, blocksJson, confidence, updatedAt " +
+                        "FROM reflow_cache"
+                )
+                db.execSQL("DROP TABLE reflow_cache")
+                db.execSQL("ALTER TABLE reflow_cache_new RENAME TO reflow_cache")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_bookmarks_bookId ON bookmarks(bookId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_highlights_bookId ON highlights(bookId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_annotations_bookId ON annotations(bookId)")
+            }
+        }
+
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'PDF'")
@@ -60,7 +87,7 @@ abstract class ReaderDatabase : RoomDatabase() {
                     context.applicationContext,
                     ReaderDatabase::class.java,
                     "pad_reader_pro.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { INSTANCE = it }
             }
     }
 }

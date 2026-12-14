@@ -9,6 +9,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -128,9 +130,11 @@ fun InkOverlay(
     var currentPressure by remember { mutableStateOf(1f) }
     var stylusActive by remember { mutableStateOf(false) }
     val density = LocalDensity.current
+    val currentStrokes by rememberUpdatedState(strokes)
+    val currentOnStrokesChange by rememberUpdatedState(onStrokesChange)
 
     Canvas(
-        modifier = modifier.pointerInput(enabled, eraserMode, inkColorArgb, inkWidthDp, strokes) {
+        modifier = modifier.pointerInput(enabled, eraserMode, inkColorArgb, inkWidthDp) {
             if (!enabled) return@pointerInput
             detectDragGestures(
                 onDragStart = { offset ->
@@ -139,7 +143,7 @@ fun InkOverlay(
                 onDragEnd = {
                     if (!eraserMode && currentPoints.size > 1) {
                         val width = inkWidthDp * (0.6f + currentPressure * 0.7f)
-                        onStrokesChange(strokes + InkStroke(currentPoints, inkColorArgb, width))
+                        currentOnStrokesChange(currentStrokes + InkStroke(currentPoints, inkColorArgb, width))
                     }
                     currentPoints = emptyList()
                     stylusActive = false
@@ -158,13 +162,13 @@ fun InkOverlay(
                 val nx = (change.position.x / size.width).coerceIn(0f, 1f)
                 val ny = (change.position.y / size.height).coerceIn(0f, 1f)
                 if (eraserMode || change.type == PointerType.Eraser) {
-                    val remaining = strokes.filterNot { stroke ->
+                    val remaining = currentStrokes.filterNot { stroke ->
                         stroke.points.any { (px, py) ->
                             val dx = px - nx; val dy = py - ny
                             dx * dx + dy * dy < 0.0016f
                         }
                     }
-                    if (remaining.size != strokes.size) onStrokesChange(remaining)
+                    if (remaining.size != currentStrokes.size) currentOnStrokesChange(remaining)
                 } else {
                     currentPoints = currentPoints + (nx to ny)
                 }
@@ -250,9 +254,16 @@ class TtsController(context: Context) {
         queue = texts
         this.onFinished = onFinished
         tts?.setSpeechRate(rate)
+        var first = true
         texts.forEachIndexed { index, text ->
-            val mode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            tts?.speak(text.take(3500), mode, null, index.toString())
+            // Language per paragraph; long paragraphs split, never dropped.
+            val cjk = text.count { it.code in 0x4E00..0x9FFF }
+            tts?.setLanguage(if (cjk > text.length / 4) Locale.CHINA else Locale.US)
+            for (chunk in text.chunked(3000)) {
+                val mode = if (first) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                first = false
+                tts?.speak(chunk, mode, null, index.toString())
+            }
         }
         isSpeaking = true
     }

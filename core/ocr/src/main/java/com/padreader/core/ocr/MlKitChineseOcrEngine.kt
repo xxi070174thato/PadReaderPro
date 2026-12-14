@@ -7,6 +7,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class OcrLineItem(val text: String, val boundingBox: RectF)
 
@@ -23,6 +24,7 @@ class MlKitChineseOcrEngine : OcrEngine {
 
     override suspend fun recognizeLines(bitmap: Bitmap): List<OcrLineItem> =
         suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { /* ML Kit task drops its result */ }
             val image = InputImage.fromBitmap(bitmap, 0)
             recognizer.process(image)
                 .addOnSuccessListener { visionText ->
@@ -38,8 +40,8 @@ class MlKitChineseOcrEngine : OcrEngine {
                     }
                     cont.resume(lines.sortedBy { it.boundingBox.top })
                 }
-                .addOnFailureListener {
-                    cont.resume(emptyList())
+                .addOnFailureListener { e ->
+                    cont.resumeWithException(e)
                 }
         }
 }

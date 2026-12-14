@@ -17,10 +17,13 @@ data class BookEntity(
     val lastReadAt: Long = System.currentTimeMillis(),
     val isFavorite: Boolean = false,
     val format: String = "PDF",
-    val collection: String = ""
+    val collection: String = "",
+    val contentHash: String = "",
+    val locatorParagraphId: String? = null,
+    val locatorOffset: Int = 0
 )
 
-@Entity(tableName = "bookmarks")
+@Entity(tableName = "bookmarks", indices = [androidx.room.Index("bookId")])
 data class BookmarkEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val bookId: String,
@@ -30,17 +33,18 @@ data class BookmarkEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "reflow_cache", primaryKeys = ["bookId", "pageIndex", "mode"])
+@Entity(tableName = "reflow_cache", primaryKeys = ["bookId", "pageIndex", "chunkIndex", "mode"])
 data class ReflowCacheEntity(
     val bookId: String,
     val pageIndex: Int,
+    val chunkIndex: Int = 0,
     val mode: String,
     val blocksJson: String,
     val confidence: Float,
     val updatedAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "highlights")
+@Entity(tableName = "highlights", indices = [androidx.room.Index("bookId")])
 data class HighlightEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val bookId: String,

@@ -12,13 +12,22 @@ object BookExporters {
         val sb = StringBuilder()
         sb.append(title).append("\n\n")
         for (p in paragraphs) {
+            if (p.text.trim().startsWith("[[IMG:")) continue
             if (p.headingLevel > 0) sb.append("\n").append(p.text.trim()).append("\n\n")
-            else sb.append("　　").append(p.text.trim()).append("\n")
+            else {
+                val text = p.text.trim()
+                val indent = if (text.any { it.code in 0x4E00..0x9FFF }) "　　" else ""
+                sb.append(indent).append(text).append("\n")
+            }
         }
         return sb.toString().toByteArray(Charsets.UTF_8)
     }
 
-    fun exportEpub(title: String, paragraphs: List<EditableParagraph>): ByteArray {
+    fun exportEpub(
+        title: String,
+        paragraphs: List<EditableParagraph>,
+        images: Map<String, ByteArray> = emptyMap()
+    ): ByteArray {
         // Split into chapters by headings.
         val chapters = mutableListOf<Pair<String, MutableList<EditableParagraph>>>()
         var currentTitle = title
@@ -61,9 +70,31 @@ object BookExporters {
   <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
 </container>"""
             )
-            val manifest = chapters.indices.joinToString("\n") {
-                """<item id="ch$it" href="ch$it.xhtml" media-type="application/xhtml+xml"/>"""
+            val usedImages = paragraphs.mapNotNull {
+                it.text.trim().removePrefix("[[IMG:").removeSuffix("]]")
+                    .takeIf { name -> it.text.trim().startsWith("[[IMG:") && images.containsKey(name) }
+            }.distinct()
+            val language = if (paragraphs.any { para ->
+                    para.text.any { it.code in 0x4E00..0x9FFF }
+                }
+            ) "zh-CN" else "en"
+            val navItems = chapters.indices.joinToString("\n") {
+                "<li><a href=\"ch$it.xhtml\">${esc(chapters[it].first)}</a></li>"
             }
+            val manifest = (listOf(
+                "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>"
+            ) + chapters.indices.map {
+                """<item id="ch$it" href="ch$it.xhtml" media-type="application/xhtml+xml"/>"""
+            } + usedImages.mapIndexed { index, name ->
+                val media = when (name.substringAfterLast('.', "").lowercase()) {
+                    "png" -> "image/png"
+                    "webp" -> "image/webp"
+                    "gif" -> "image/gif"
+                    "svg" -> "image/svg+xml"
+                    else -> "image/jpeg"
+                }
+                """<item id="img$index" href="images/$name" media-type="$media"/>"""
+            }).joinToString("\n")
             val spine = chapters.indices.joinToString("\n") { """<itemref idref="ch$it"/>""" }
             add(
                 "OEBPS/content.opf",
@@ -72,7 +103,7 @@ object BookExporters {
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="bookid">urn:uuid:${java.util.UUID.randomUUID()}</dc:identifier>
     <dc:title>${esc(title)}</dc:title>
-    <dc:language>zh-CN</dc:language>
+    <dc:language>$language</dc:language>
     <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
   </metadata>
   <manifest>
@@ -83,10 +114,33 @@ $spine
   </spine>
 </package>"""
             )
+            add(
+                "OEBPS/nav.xhtml",
+                """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>目录</title></head>
+<body><nav epub:type="toc"><ol>
+$navItems
+</ol></nav></body></html>"""
+            )
+            for (name in usedImages) {
+                zip.putNextEntry(ZipEntry("OEBPS/images/$name"))
+                zip.write(images.getValue(name))
+                zip.closeEntry()
+            }
             chapters.forEachIndexed { index, (chapterTitle, paras) ->
                 val body = paras.joinToString("\n") { p ->
-                    if (p.headingLevel > 0) "<h2>${esc(p.text.trim())}</h2>"
-                    else "<p>${esc(p.text.trim())}</p>"
+                    val trimmed = p.text.trim()
+                    when {
+                        trimmed.startsWith("[[IMG:") -> {
+                            val name = trimmed.removePrefix("[[IMG:").removeSuffix("]]")
+                            if (images.containsKey(name)) {
+                                "<p><img src=\"images/$name\" alt=\"\"/></p>"
+                            } else ""
+                        }
+                        p.headingLevel > 0 -> "<h2>${esc(trimmed)}</h2>"
+                        else -> "<p>${esc(trimmed)}</p>"
+                    }
                 }
                 add(
                     "OEBPS/ch$index.xhtml",

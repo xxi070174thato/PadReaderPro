@@ -5,6 +5,10 @@ on:
     branches: [ "**" ]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -25,15 +29,22 @@ jobs:
 
       - name: Fetch MiSans fonts from Xiaomi (not redistributed in this repo)
         run: |
-          curl -L -o /tmp/MiSans.zip https://hyperos.mi.com/font-download/MiSans.zip
+          curl -fL --retry 3 -o /tmp/MiSans.zip https://hyperos.mi.com/font-download/MiSans.zip
           cd feature/reader/src/main/res/font
           for w in Light Regular Medium Semibold Bold; do
             unzip -o -j /tmp/MiSans.zip "MiSans/ttf/MiSans-$w.ttf"
             mv "MiSans-$w.ttf" "misans_$(echo $w | tr '[:upper:]' '[:lower:]').ttf"
           done
-          curl -L -o lxgw_wenkai.ttf https://github.com/lxgw/LxgwWenKai/releases/download/v1.501/LXGWWenKai-Regular.ttf
-          curl -L -o noto_serif_sc.otf https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf
+          curl -fL --retry 3 -o lxgw_wenkai.ttf https://github.com/lxgw/LxgwWenKai/releases/download/v1.501/LXGWWenKai-Regular.ttf
+          curl -fL --retry 3 -o noto_serif_sc.otf https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf
           ls -lh
+
+      - name: Unit tests
+        run: gradle :core:reflow:testDebugUnitTest --no-daemon
+
+      - name: Lint
+        run: gradle :app:lintDebug --no-daemon
+        continue-on-error: true
 
       - name: Build Debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace

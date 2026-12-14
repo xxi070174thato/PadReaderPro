@@ -83,6 +83,12 @@ interface ReaderDao {
     @Query("SELECT * FROM vocab ORDER BY createdAt DESC")
     fun observeVocab(): Flow<List<VocabEntity>>
 
+    @Query("SELECT * FROM highlights")
+    suspend fun getAllHighlights(): List<HighlightEntity>
+
+    @Query("SELECT * FROM vocab")
+    suspend fun getAllVocab(): List<VocabEntity>
+
     @Insert
     suspend fun insertVocab(vocab: VocabEntity)
 
@@ -101,4 +107,13 @@ interface ReaderDao {
 
     @Query("SELECT * FROM vocab ORDER BY createdAt ASC")
     suspend fun allVocab(): List<VocabEntity>
+
+    @Query("SELECT * FROM bookmarks")
+    suspend fun allBookmarks(): List<BookmarkEntity>
+
+    @Query("SELECT * FROM annotations")
+    suspend fun allAnnotations(): List<AnnotationEntity>
+
+    @Query("SELECT * FROM reading_stats")
+    suspend fun allStats(): List<ReadingStatEntity>
 }

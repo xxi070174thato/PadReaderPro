@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PadReader</string>
+    <string name="library_title">Library</string>
+    <string name="import_book">Import book</string>
+    <string name="reader_back">Back to library</string>
+    <string name="reader_error_title">Cannot open this book</string>
+    <string name="reader_retry">Keep trying</string>
+    <string name="convert_failed_pages">%1$d pages failed to recognise and were skipped</string>
+</resources>

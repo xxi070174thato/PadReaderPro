@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PadReader</string>
+    <string name="library_title">书架</string>
+    <string name="import_book">导入书籍</string>
+    <string name="reader_back">返回书架</string>
+    <string name="reader_error_title">无法打开这本书</string>
+    <string name="reader_retry">继续尝试</string>
+    <string name="convert_failed_pages">%1$d 页识别失败，已跳过</string>
+</resources>

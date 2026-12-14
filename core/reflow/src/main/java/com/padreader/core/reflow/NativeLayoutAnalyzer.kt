@@ -41,22 +41,50 @@ class NativeLayoutAnalyzer {
     }
 
     internal fun splitColumnsByXProjection(chars: List<PdfCharBox>, pageWidth: Float): List<RectF> {
-        val w = pageWidth.toInt().coerceAtLeast(1)
-        val bins = IntArray(w)
-        for (c in chars) {
-            for (x in c.rect.left.toInt().coerceIn(0, w - 1)..c.rect.right.toInt().coerceIn(0, w - 1)) bins[x]++
-        }
-        val start = (w * 0.30f).toInt(); val end = (w * 0.70f).toInt(); var zeroRun = 0
-        for (x in start..end) {
-            if (bins[x] == 0) zeroRun++ else {
-                if (zeroRun >= 16) {
-                    val splitX = x - zeroRun / 2f
-                    return listOf(RectF(0f, 0f, splitX, Float.MAX_VALUE), RectF(splitX, 0f, pageWidth, Float.MAX_VALUE))
-                }
-                zeroRun = 0
+        // Titles spanning both columns would fill the gutter in a plain
+        // projection, so only body-sized chars vote for the gutter.
+        val baseSize = chars.groupingBy { ((it.fontSize * 2f).toInt() / 2f) }
+            .eachCount().maxByOrNull { it.value }?.key ?: 11f
+        val body = chars.filter { it.fontSize <= baseSize * 1.15f }
+            .ifEmpty { chars }
+        fun findGutter(from: Float, to: Float): Float? {
+            val w = pageWidth.toInt().coerceAtLeast(1)
+            val bins = IntArray(w)
+            for (c in body) {
+                if (c.rect.centerX() < from || c.rect.centerX() > to) continue
+                for (x in c.rect.left.toInt().coerceIn(0, w - 1)..c.rect.right.toInt().coerceIn(0, w - 1)) bins[x]++
             }
+            val start = (from + (to - from) * 0.25f).toInt()
+            val end = (from + (to - from) * 0.75f).toInt()
+            var zeroRun = 0
+            for (x in start..end.coerceAtMost(w - 1)) {
+                if (bins[x] == 0) zeroRun++ else {
+                    if (zeroRun >= 12) return x - zeroRun / 2f
+                    zeroRun = 0
+                }
+            }
+            return null
         }
-        return listOf(RectF(0f, 0f, pageWidth, Float.MAX_VALUE))
+        val first = findGutter(0f, pageWidth) ?: return listOf(RectF(0f, 0f, pageWidth, Float.MAX_VALUE))
+        val leftCount = body.count { it.rect.centerX() < first }
+        val rightCount = body.count { it.rect.centerX() >= first }
+        if (leftCount < body.size / 6 || rightCount < body.size / 6) {
+            return listOf(RectF(0f, 0f, pageWidth, Float.MAX_VALUE))
+        }
+        // Try a third column on the right half.
+        val second = findGutter(first, pageWidth)
+        return if (second != null &&
+            body.count { it.rect.centerX() in first..second } >= body.size / 8 &&
+            body.count { it.rect.centerX() > second } >= body.size / 8
+        ) {
+            listOf(
+                RectF(0f, 0f, first, Float.MAX_VALUE),
+                RectF(first, 0f, second, Float.MAX_VALUE),
+                RectF(second, 0f, pageWidth, Float.MAX_VALUE)
+            )
+        } else {
+            listOf(RectF(0f, 0f, first, Float.MAX_VALUE), RectF(first, 0f, pageWidth, Float.MAX_VALUE))
+        }
     }
 
     private fun groupCharsIntoLines(chars: List<PdfCharBox>): List<TextLine> {

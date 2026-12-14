@@ -86,13 +86,19 @@ object EbookParsers {
     }
 
     private fun unzip(bytes: ByteArray): Map<String, ByteArray> {
+        // Guard against zip bombs: cap entry count, single entry size
+        // and total decompressed size.
         val map = LinkedHashMap<String, ByteArray>()
+        var totalBytes = 0L
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory) {
-                    val data = zip.readBytes()
-                    if (data.size < 64 * 1024 * 1024) map[entry.name] = data
+                    require(map.size < 2000) { "压缩包内文件过多（超过 2000 个）" }
+                    val data = readLimited(zip, 32L * 1024 * 1024)
+                    totalBytes += data.size
+                    require(totalBytes <= 256L * 1024 * 1024) { "解压后文件过大" }
+                    map[entry.name] = data
                 }
                 entry = zip.nextEntry
             }
@@ -100,26 +106,46 @@ object EbookParsers {
         return map
     }
 
+    private fun readLimited(input: java.io.InputStream, maxBytes: Long): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            total += n
+            require(total <= maxBytes) { "压缩包内单个文件过大" }
+            out.write(buffer, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     private fun unescapeHtml(s: String): String = s
         .replace("&nbsp;", " ").replace("&#160;", " ")
         .replace("&lt;", "<").replace("&gt;", ">")
         .replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'")
+        .replace("&hellip;", "…").replace("&mdash;", "—").replace("&ndash;", "–")
+        .replace("&ldquo;", "“").replace("&rdquo;", "”")
+        .replace("&lsquo;", "‘").replace("&rsquo;", "’")
+        .replace("&middot;", "·").replace("&copy;", "©")
         .replace(Regex("&#x([0-9a-fA-F]+);")) { m ->
-            m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: ""
+            m.groupValues[1].toIntOrNull(16)
+                ?.let { String(Character.toChars(it)) } ?: ""
         }
         .replace(Regex("&#(\\d+);")) { m ->
-            m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: ""
+            m.groupValues[1].toIntOrNull()
+                ?.let { String(Character.toChars(it)) } ?: ""
         }
         .replace("&amp;", "&")
 
     /** Convert an HTML/XHTML fragment into paragraphs with heading levels. */
     fun htmlToParagraphs(html: String, builder: ParaBuilder) {
         var s = html
-            .replace(Regex("(?is)<script.*?</script>"), "")
-            .replace(Regex("(?is)<style.*?</style>"), "")
-            .replace(Regex("(?is)<head.*?</head>"), "")
+            .replace(Regex("(?is)<script\\b.*?</script>"), "")
+            .replace(Regex("(?is)<style\\b.*?</style>"), "")
+            .replace(Regex("(?is)<head\\b.*?</head>"), "")
         // Mark block boundaries.
-        s = s.replace(Regex("(?i)<img[^>]+src=\"([^\"]+)\"[^>]*>")) { m ->
+        s = s.replace(Regex("(?i)<img[^>]+src=[\"']([^\"']+)[\"'][^>]*>")) { m ->
             "\n\n[[IMG:${m.groupValues[1]}]]\n\n"
         }
         s = s.replace(Regex("(?i)<br\\s*/?>"), "\n")
@@ -143,7 +169,7 @@ object EbookParsers {
     }
 
     private val CHAPTER_REGEX = Regex(
-        "^\\s*(第[0-9零一二三四五六七八九十百千两]+[章回节卷部篇集].{0,40}|Chapter\\s+\\d+.{0,60}|卷[0-9零一二三四五六七八九十百千]+.{0,40}|序章|楔子|引子|尾声|后记|番外.{0,30})\\s*$",
+        "^\\s*(第[0-9零一二三四五六七八九十百千两]+[章回节卷部篇集].{0,40}|Chapter\\s+(?:\\d+|[IVXLCDM]+|One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|Eleven|Twelve).{0,60}|卷[0-9零一二三四五六七八九十百千]+.{0,40}|序章|楔子|引子|尾声|后记|番外.{0,30})\\s*$",
         RegexOption.IGNORE_CASE
     )
 
@@ -171,14 +197,15 @@ object EbookParsers {
     private fun parseEpub(bytes: ByteArray): ParsedEbook {
         val files = unzip(bytes)
         val container = files["META-INF/container.xml"]?.let { decodeText(it) } ?: ""
-        val opfPath = Regex("full-path=\"([^\"]+)\"").find(container)?.groupValues?.get(1)
+        val opfPath = Regex("full-path=[\"']([^\"']+)[\"']").find(container)?.groupValues?.get(1)
             ?: files.keys.firstOrNull { it.endsWith(".opf", true) }
             ?: error("EPUB 缺少 OPF")
         val opf = decodeText(files[opfPath] ?: error("EPUB OPF 无法读取"))
         val opfDir = opfPath.substringBeforeLast('/', "")
         fun resolve(href: String): String {
-            val clean = href.substringBefore('#')
-                .replace("%20", " ")
+            val clean = runCatching {
+                java.net.URLDecoder.decode(href.substringBefore('#'), "UTF-8")
+            }.getOrDefault(href.substringBefore('#').replace("%20", " "))
             val joined = if (opfDir.isEmpty()) clean else "$opfDir/$clean"
             val parts = mutableListOf<String>()
             for (p in joined.split('/')) {
@@ -198,14 +225,17 @@ object EbookParsers {
         var coverHref: String? = null
         for (m in Regex("(?is)<item\\s+([^>]+)/?>").findAll(opf)) {
             val attrs = m.groupValues[1]
-            val id = Regex("id=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: continue
-            val href = Regex("href=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: continue
+            val id = Regex("id=[\"']([^\"']+)[\"']").find(attrs)?.groupValues?.get(1) ?: continue
+            val href = Regex("href=[\"']([^\"']+)[\"']").find(attrs)?.groupValues?.get(1) ?: continue
             manifest[id] = href
-            if (attrs.contains("cover-image") || id.contains("cover", true)) coverHref = href
+            val isImage = href.substringAfterLast('.', "").lowercase() in
+                setOf("jpg", "jpeg", "png", "webp", "gif")
+            if (isImage && attrs.contains("cover-image")) coverHref = href
+            else if (isImage && coverHref == null && id.contains("cover", true)) coverHref = href
         }
-        Regex("(?is)<meta[^>]+name=\"cover\"[^>]+content=\"([^\"]+)\"").find(opf)
+        Regex("(?is)<meta[^>]+name=[\"']cover[\"'][^>]+content=[\"']([^\"']+)[\"']").find(opf)
             ?.groupValues?.get(1)?.let { coverHref = manifest[it] ?: coverHref }
-        val spine = Regex("(?is)<itemref\\s+[^>]*idref=\"([^\"]+)\"").findAll(opf)
+        val spine = Regex("(?is)<itemref\\s+[^>]*idref=[\"']([^\"']+)[\"']").findAll(opf)
             .map { it.groupValues[1] }.toList()
         val b = ParaBuilder()
         if (!title.isNullOrBlank()) b.add(title, 1)
@@ -219,7 +249,7 @@ object EbookParsers {
                 else resolve("$chapterDir/$src".removePrefix("$opfDir/"))
                 val data = files[resolved] ?: files[src]
                     ?: files.entries.firstOrNull { it.key.endsWith(src.substringAfterLast('/')) }?.value
-                if (data == null || data.size < 3000) {
+                if (data == null || data.size < 400) {
                     m.value
                 } else {
                     val ext = src.substringAfterLast('.', "jpg").lowercase()
@@ -237,13 +267,28 @@ object EbookParsers {
         }
         if (b.list.size <= 1) { // spine failed: fall back to all html files in name order
             files.keys.filter { it.endsWith(".xhtml", true) || it.endsWith(".html", true) || it.endsWith(".htm", true) }
-                .sorted().forEach { htmlToParagraphs(decodeText(files[it]!!), b) }
+                .sortedWith(compareBy(naturalComparator()) { it })
+                .forEach { htmlToParagraphs(decodeText(files[it]!!), b) }
         }
         val cover = coverHref?.let { files[resolve(it)] ?: files[it] }
         return b.build(title, author, cover, images)
     }
 
     // ---------- HTML / Markdown ----------
+
+    private fun naturalComparator(): Comparator<String> = Comparator { a, b ->
+        val pa = a.split(Regex("(?<=\\D)(?=\\d)|(?<=\\d)(?=\\D)"))
+        val pb = b.split(Regex("(?<=\\D)(?=\\d)|(?<=\\d)(?=\\D)"))
+        var result = 0
+        for (i in 0 until minOf(pa.size, pb.size)) {
+            val x = pa[i]; val y = pb[i]
+            result = if (x.all { it.isDigit() } && y.all { it.isDigit() }) {
+                x.toLongOrNull()?.compareTo(y.toLongOrNull() ?: 0L) ?: x.compareTo(y)
+            } else x.compareTo(y)
+            if (result != 0) break
+        }
+        if (result != 0) result else pa.size.compareTo(pb.size)
+    }
 
     private fun parseHtml(bytes: ByteArray): ParsedEbook {
         val html = decodeText(bytes)
@@ -301,7 +346,7 @@ object EbookParsers {
         if (!title.isNullOrBlank()) b.add(title, 1)
         val body = Regex("(?is)<body[^>]*>(.*)</body>").find(xml)?.groupValues?.get(1) ?: xml
         // Section titles become headings, <p> become paragraphs, in order.
-        val token = Regex("(?is)<title>(.*?)</title>|<subtitle>(.*?)</subtitle>|<p[^>]*>(.*?)</p>")
+        val token = Regex("(?is)<title>(.*?)</title>|<subtitle>(.*?)</subtitle>|<p(?:\\s[^>]*)?>(.*?)</p>|<v(?:\\s[^>]*)?>(.*?)</v>")
         for (m in token.findAll(body)) {
             val inner = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: continue
             val text = unescapeHtml(inner.replace(Regex("(?is)<[^>]+>"), " ")).trim()
@@ -322,11 +367,43 @@ object EbookParsers {
         val author = Regex("(?is)<dc:creator>(.*?)</dc:creator>").find(core)?.groupValues?.get(1)
             ?.let { unescapeHtml(it).trim() }
         val b = ParaBuilder()
-        for (m in Regex("(?is)<w:p[ >].*?</w:p>").findAll(xml)) {
-            val p = m.value
-            val style = Regex("w:pStyle w:val=\"([^\"]+)\"").find(p)?.groupValues?.get(1) ?: ""
-            val text = Regex("(?is)<w:t[^>]*>(.*?)</w:t>").findAll(p)
+        // Embedded images: keep them as reflow image blocks.
+        val images = mutableMapOf<String, ByteArray>()
+        for ((name, data) in files) {
+            if (name.startsWith("word/media/") && data.size > 400) {
+                val ext = name.substringAfterLast('.', "jpg").lowercase()
+                images["docx_${images.size}.$ext"] = data
+            }
+        }
+        // Map r:embed ids to media files via document.xml.rels so images
+        // land at the right paragraph even when media order differs.
+        val relsXml = files["word/_rels/document.xml.rels"]?.let { decodeText(it) } ?: ""
+        val relMap = Regex("Id=\"([^\"]+)\"[^>]*Target=\"([^\"]+)\"")
+            .findAll(relsXml)
+            .associate { it.groupValues[1] to it.groupValues[2].substringAfterLast('/') }
+        val mediaByFileName = files.keys
+            .filter { it.startsWith("word/media/") }
+            .associateBy { it.substringAfterLast('/') }
+        var imageIndex = 0
+        // Walk paragraphs and tables in document order.
+        for (block in docxBlocks(xml)) {
+            if (block.startsWith("<w:tbl>")) {
+                for (row in Regex("(?is)<w:tr[ >].*?</w:tr>").findAll(block)) {
+                    val cells = Regex("(?is)<w:tc[ >].*?</w:tc>").findAll(row.value).map { cell ->
+                        Regex("(?is)<w:t(?:\s[^>]*)?>(.*?)</w:t>").findAll(cell.value)
+                            .joinToString("") { unescapeHtml(it.groupValues[1]) }
+                    }.toList()
+                    if (cells.any { it.isNotBlank() }) {
+                        b.add(cells.joinToString(" | "))
+                    }
+                }
+                continue
+            }
+            val style = Regex("w:pStyle w:val=\"([^\"]+)\"").find(block)?.groupValues?.get(1) ?: ""
+            var text = Regex("(?is)<w:t(?:\s[^>]*)?>(.*?)</w:t>").findAll(block)
                 .joinToString("") { unescapeHtml(it.groupValues[1]) }
+            val isList = block.contains("<w:numPr>") || style.contains("List", true)
+            if (isList && text.isNotBlank()) text = "• $text"
             val heading = when {
                 style.contains("Heading1", true) || style.contains("Title", true) -> 1
                 style.contains("Heading2", true) -> 2
@@ -335,8 +412,59 @@ object EbookParsers {
                 else -> 0
             }
             b.add(text, heading)
+            // Image references (a:blip) inside this paragraph.
+            for (blip in Regex("a:blip[^>]*r:embed=\"([^\"]+)\"").findAll(block)) {
+                val target = relMap[blip.groupValues[1]]
+                val entryName = target?.let { mediaByFileName[it] }
+                val storedName = images.entries.firstOrNull { (name, _) ->
+                    entryName != null && name.endsWith(
+                        "." + entryName.substringAfterLast('.', "jpg").lowercase()
+                    ) && images[name] === files[entryName]
+                }?.key ?: images.keys.elementAtOrNull(imageIndex)
+                if (storedName != null) {
+                    b.add("[[IMG:$storedName]]")
+                    imageIndex++
+                }
+            }
         }
-        return b.build(title, author)
+        val built = b.build(title, author)
+        return built.copy(images = images)
+    }
+
+    /** Top-level DOCX blocks with nested-table counting. */
+    private fun docxBlocks(xml: String): List<String> {
+        val blocks = mutableListOf<String>()
+        var i = 0
+        while (i < xml.length) {
+            val tblStart = xml.indexOf("<w:tbl>", i)
+            val pStart = Regex("<w:p[ >]").find(xml, i)?.range?.first ?: -1
+            when {
+                tblStart >= 0 && (pStart < 0 || tblStart < pStart) -> {
+                    var depth = 0
+                    var j = tblStart
+                    while (j < xml.length) {
+                        when {
+                            xml.startsWith("<w:tbl>", j) -> { depth++; j += 7 }
+                            xml.startsWith("</w:tbl>", j) -> {
+                                depth--; j += 8
+                                if (depth == 0) break
+                            }
+                            else -> j++
+                        }
+                    }
+                    blocks.add(xml.substring(tblStart, j.coerceAtMost(xml.length)))
+                    i = j
+                }
+                pStart >= 0 -> {
+                    val end = xml.indexOf("</w:p>", pStart)
+                    if (end < 0) break
+                    blocks.add(xml.substring(pStart, end + 6))
+                    i = end + 6
+                }
+                else -> break
+            }
+        }
+        return blocks
     }
 
     private fun parseOdt(bytes: ByteArray): ParsedEbook {
@@ -349,7 +477,11 @@ object EbookParsers {
         val token = Regex("(?is)<text:h[^>]*>(.*?)</text:h>|<text:p[^>]*>(.*?)</text:p>")
         for (m in token.findAll(xml)) {
             val inner = m.groupValues.drop(1).firstOrNull { it.isNotEmpty() } ?: continue
-            val text = unescapeHtml(inner.replace(Regex("(?is)<[^>]+>"), "")).trim()
+            val spaced = inner
+                .replace(Regex("<text:s(?:\\s[^>]*)?/>"), " ")
+                .replace(Regex("<text:tab\\s*/>"), " ")
+                .replace(Regex("<text:line-break\\s*/>"), "\n")
+            val text = unescapeHtml(spaced.replace(Regex("(?is)<[^>]+>"), "")).trim()
             b.add(text, if (m.value.startsWith("<text:h", true)) 2 else 0)
         }
         return b.build(title, null)
@@ -359,6 +491,14 @@ object EbookParsers {
 
     private fun parseRtf(bytes: ByteArray): ParsedEbook {
         val raw = String(bytes, Charsets.ISO_8859_1)
+        val codePage = Regex("\\\\ansicpg(\\d+)").find(raw)?.groupValues?.get(1)?.toIntOrNull()
+        val rtfCharset = when (codePage) {
+            936, 20936 -> runCatching { Charset.forName("GB18030") }.getOrDefault(Charsets.ISO_8859_1)
+            1252, null -> runCatching { Charset.forName("windows-1252") }.getOrDefault(Charsets.ISO_8859_1)
+            else -> runCatching { Charset.forName("windows-$codePage") }
+                .getOrDefault(Charsets.ISO_8859_1)
+        }
+        var ucSkip = 1
         val out = StringBuilder()
         var i = 0
         var skipDepth = -1
@@ -374,6 +514,12 @@ object EbookParsers {
                 }
                 c == '\\' && i + 1 < raw.length -> {
                     val next = raw[i + 1]
+                    if (next == '*') {
+                        // Ignorable destination group: skip whole group.
+                        if (skipDepth < 0) skipDepth = depth
+                        i += 2
+                        continue
+                    }
                     if (next == '\'') { // \'xx byte in GBK/ANSI
                         val hex = raw.substring(i + 2, minOf(i + 4, raw.length))
                         val byteVal = hex.toIntOrNull(16)
@@ -386,7 +532,7 @@ object EbookParsers {
                                 j += 4
                             }
                             out.append(runCatching {
-                                String(gbk.toByteArray(), Charset.forName("GB18030"))
+                                String(gbk.toByteArray(), rtfCharset)
                             }.getOrDefault(""))
                             i = j
                         } else i += 4
@@ -408,8 +554,19 @@ object EbookParsers {
                                 "par", "sect", "page" -> out.append("\n\n")
                                 "line" -> out.append("\n")
                                 "tab" -> out.append(' ')
+                                "uc" -> ucSkip = num.toIntOrNull() ?: 1
                                 "u" -> num.toIntOrNull()?.let {
                                     out.append((if (it < 0) it + 65536 else it).toChar())
+                                    // Skip fallback characters (usually '?').
+                                    var skipped = 0
+                                    while (skipped < ucSkip && j < raw.length) {
+                                        if (raw[j] == '\\' && j + 1 < raw.length && raw[j + 1] == '\'') {
+                                            j += 4
+                                        } else {
+                                            j++
+                                        }
+                                        skipped++
+                                    }
                                 }
                             }
                         }
@@ -446,7 +603,29 @@ object EbookParsers {
 
     /** PalmDOC LZ77 decompression. */
     private fun palmDocDecompress(data: ByteArray): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
+        // Growable random-access buffer: back-references read directly
+        // instead of copying the whole output each time (was O(N^2)).
+        var buffer = ByteArray(8192)
+        var size = 0
+        fun ensure(extra: Int) {
+            if (size + extra > buffer.size) {
+                buffer = buffer.copyOf(maxOf(buffer.size * 2, size + extra))
+            }
+        }
+        fun writeByte(b: Int) {
+            ensure(1)
+            buffer[size++] = b.toByte()
+        }
+        fun writeBytes(src: ByteArray, off: Int, len: Int) {
+            ensure(len)
+            src.copyInto(buffer, size, off, off + len)
+            size += len
+        }
+        val out = object {
+            fun write(b: Int) = writeByte(b)
+            fun write(src: ByteArray, off: Int, len: Int) = writeBytes(src, off, len)
+            fun toByteArray(): ByteArray = buffer.copyOf(size)
+        }
         var i = 0
         while (i < data.size) {
             val c = data[i].toInt() and 0xFF
@@ -464,12 +643,10 @@ object EbookParsers {
                     i++
                     val distance = (pair shr 3) and 0x7FF
                     val length = (pair and 0x7) + 3
-                    val buf = out.toByteArray()
-                    var pos = buf.size - distance
+                    var pos = size - distance
                     if (distance == 0 || pos < 0) continue
                     repeat(length) {
-                        val byte = if (pos < buf.size) buf[pos] else out.toByteArray()[pos]
-                        out.write(byte.toInt())
+                        writeByte(buffer[pos].toInt() and 0xFF)
                         pos++
                     }
                 }
@@ -488,12 +665,44 @@ object EbookParsers {
         require(recordCount > 0) { "MOBI 记录为空" }
         val offsets = (0 until recordCount).map { u32(bytes, 78 + it * 8).toInt() }
         fun record(index: Int): ByteArray {
-            val start = offsets[index]
+            val start = offsets[index].coerceIn(0, bytes.size)
             val end = if (index + 1 < recordCount) offsets[index + 1] else bytes.size
-            return bytes.copyOfRange(start.coerceIn(0, bytes.size), end.coerceIn(start, bytes.size))
+            return bytes.copyOfRange(start, end.coerceIn(start, bytes.size))
         }
-        val header = record(0)
+        var header = record(0)
+        var textStartRecord = 1
+        // KF8 (AZW3): EXTH record 121 points at the KF8 boundary record,
+        // whose header describes the KF8 text records that follow it.
+        run {
+            if (header.size > 16 && String(header, 16, 4, Charsets.US_ASCII) == "MOBI") {
+                val mobiLen = u32(header, 20).toInt()
+                val exthStart = 16 + mobiLen
+                if (exthStart + 12 <= header.size &&
+                    String(header, exthStart, 4, Charsets.US_ASCII) == "EXTH"
+                ) {
+                    val exthCount = u32(header, exthStart + 8).toInt()
+                    var pos = exthStart + 12
+                    repeat(exthCount) {
+                        if (pos + 8 > header.size) return@repeat
+                        val type = u32(header, pos).toInt()
+                        val length = u32(header, pos + 4).toInt()
+                        if (length < 8 || pos + length > header.size) return@repeat
+                        if (type == 121 && length >= 12) {
+                            val boundary = u32(header, pos + 8).toInt()
+                            if (boundary in 1 until recordCount) {
+                                header = record(boundary)
+                                textStartRecord = boundary + 1
+                            }
+                        }
+                        pos += length
+                    }
+                }
+            }
+        }
+        val encryption = if (header.size >= 14) u16(header, 12) else 0
+        require(encryption == 0) { "受 DRM 保护的 MOBI/AZW 文件无法打开" }
         val compression = u16(header, 0)
+        require(compression != 17480) { "HUFF/CDIC 压缩的 MOBI 暂不支持" }
         val textRecordCount = u16(header, 8)
         var encoding = Charsets.UTF_8
         var title: String? = null
@@ -511,8 +720,8 @@ object EbookParsers {
                     title = String(header, nameOff, nameLen, encoding).trim()
                 }
             }
-            if (mobiLen >= 0xF0 && header.size >= 16 + 0xF2) {
-                extraDataFlags = u16(header, 16 + 0xF0)
+            if (mobiLen >= 0xE4 && header.size >= 0xF4) {
+                extraDataFlags = u16(header, 0xF2)
             }
         }
         if (title.isNullOrBlank()) {
@@ -520,7 +729,7 @@ object EbookParsers {
                 .takeIf { it.isNotBlank() }
         }
         val textBytes = java.io.ByteArrayOutputStream()
-        for (r in 1..minOf(textRecordCount, recordCount - 1)) {
+        for (r in textStartRecord..minOf(textStartRecord + textRecordCount - 1, recordCount - 1)) {
             var rec = record(r)
             // Strip trailing extra-data entries flagged in the MOBI header.
             if (extraDataFlags != 0 && rec.isNotEmpty()) {
@@ -543,7 +752,7 @@ object EbookParsers {
                     }
                     flags = flags shr 1
                 }
-                if (extraDataFlags and 1 != 0) size -= (rec.last().toInt() and 0x3) + 1
+                if (extraDataFlags and 1 != 0 && size > 0) size -= (rec[size - 1].toInt() and 0x3) + 1
                 if (size in 0 until rec.size) rec = rec.copyOf(size)
             }
             val decoded = when (compression) {

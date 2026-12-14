@@ -65,6 +65,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
@@ -163,7 +164,14 @@ fun ReaderScreen(
     onVolumeKeysChange: (Boolean) -> Unit = {},
     imageBaseDir: String? = null,
     isInPip: Boolean = false,
-    onEnterPip: () -> Unit = {}
+    turnSignal: Int = 0,
+    turnForward: Boolean = true,
+    initialLocatorId: String? = null,
+    onLocatorChange: (String, Int) -> Unit = { _, _ -> },
+    pageImageRects: List<android.graphics.RectF> = emptyList(),
+    onRequestHighRes: (Float) -> Unit = {},
+    onEnterPip: () -> Unit = {},
+    onCancelConvert: () -> Unit = {}
 ) {
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -195,6 +203,7 @@ fun ReaderScreen(
     val selectionToolbar = remember { ReaderSelectionToolbar() }
     val clipboard = LocalClipboardManager.current
     val readerContext = LocalContext.current
+    val activity = readerContext as? Activity
     val ttsController = remember { TtsController(readerContext) }
     DisposableEffect(Unit) { onDispose { ttsController.shutdown() } }
     LaunchedEffect(keepScreenOn) {
@@ -206,7 +215,6 @@ fun ReaderScreen(
         }
     }
     val haptics = LocalHapticFeedback.current
-    val activity = LocalContext.current as? Activity
 
     val darkChrome = backgroundPreset == BackgroundPreset.DARK_NIGHT ||
         backgroundPreset == BackgroundPreset.SOFT_GRAY ||
@@ -335,6 +343,27 @@ fun ReaderScreen(
             turnTo(SpreadLayoutCalculator.prevSpreadStart(spread, isDualPage), forward = false)
         }
     }
+    LaunchedEffect(turnSignal) {
+        if (turnSignal != 0) {
+            if (turnForward) goNextPage() else goPrevPage()
+        }
+    }
+    var locatorRestored by remember { mutableStateOf(false) }
+    LaunchedEffect(pagination, initialLocatorId) {
+        if (!locatorRestored && initialLocatorId != null && pagination.leftPages.isNotEmpty()) {
+            val index = pagination.leftPages.indexOfFirst { page ->
+                page.any { it.id == initialLocatorId }
+            }
+            if (index >= 0) {
+                subPage = if (isDualPage) index / 2 * 2 else index
+                locatorRestored = true
+            }
+        }
+    }
+    LaunchedEffect(subPage, pagination) {
+        val first = pagination.leftPages.getOrNull(subPage)?.firstOrNull()
+        if (first != null) onLocatorChange(first.id, first.pageIndex)
+    }
     val jumpToPage = { page: Int ->
         if (pagedReflow && pageSources.isNotEmpty()) {
             val index = pageSources.indexOfFirst { it >= page }
@@ -392,9 +421,36 @@ fun ReaderScreen(
         // Auto-paginate the whole book into screen pages that fit exactly,
         // regardless of the original PDF page boundaries. Overflow moves to
         // the next screen page; a page never scrolls inside itself.
-        val pagination = remember(
-            editableParagraphs, typography, maxWidth, maxHeight, isDualPage, pagedReflow
+        val imageHeights by produceState(
+            initialValue = emptyMap<String, Float>(),
+            editableParagraphs, imageBaseDir, maxWidth
         ) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                if (imageBaseDir == null) emptyMap()
+                else editableParagraphs.mapNotNull { para ->
+                    val name = para.text.trim()
+                        .takeIf { it.startsWith("[[IMG:") }
+                        ?.removePrefix("[[IMG:")?.removeSuffix("]]")
+                        ?: return@mapNotNull null
+                    val bounds = android.graphics.BitmapFactory.Options()
+                        .apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(
+                        java.io.File(imageBaseDir, name).absolutePath, bounds
+                    )
+                    if (bounds.outWidth > 0) {
+                        val widthDp = (maxWidth.value - 64f).coerceAtLeast(200f)
+                        val height = (widthDp * bounds.outHeight / bounds.outWidth)
+                            .coerceAtMost(520f)
+                        name to height
+                    } else null
+                }.toMap()
+            }
+        }
+        val pagination by produceState(
+            initialValue = Pagination(emptyList(), emptyList()),
+            editableParagraphs, typography, maxWidth, maxHeight, isDualPage, pagedReflow, imageHeights
+        ) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             if (!pagedReflow || editableParagraphs.isEmpty()) {
                 Pagination(emptyList(), emptyList())
             } else {
@@ -422,10 +478,12 @@ fun ReaderScreen(
                 )
                 Pagination(
                     leftPages = paginateBlocksEstimated(
-                        blocks, textWidthDp, textHeightDp, typography, density.fontScale
+                        blocks, textWidthDp, textHeightDp, typography, density.fontScale,
+                        imageHeights
                     ),
                     rightPages = emptyList()
                 )
+            }
             }
         }
         SideEffect {
@@ -462,19 +520,53 @@ fun ReaderScreen(
                 val shaderMode = if (backgroundPreset.shaderMode == 0 && typography.textColorArgb != 0L) {
                     1
                 } else backgroundPreset.shaderMode
-                val colorEffect = remember(backgroundPreset, effectiveTextColor, shaderMode) {
+                var rowSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+                val scaledRects = remember(pageImageRects, rowSize) {
+                    pageImageRects.map { r ->
+                        android.graphics.RectF(
+                            r.left * rowSize.width, r.top * rowSize.height,
+                            r.right * rowSize.width, r.bottom * rowSize.height
+                        )
+                    }
+                }
+                val colorEffect = remember(backgroundPreset, effectiveTextColor, shaderMode, scaledRects) {
                     PageColorShader.createRenderEffect(
                         mode = shaderMode,
                         bgColor = backgroundPreset.bgColor,
-                        textColor = effectiveTextColor
+                        textColor = effectiveTextColor,
+                        imageRects = scaledRects
                     ).asComposeRenderEffect()
+                }
+                var zoomScale by remember(currentPage) { mutableStateOf(1f) }
+                var zoomOffset by remember(currentPage) {
+                    mutableStateOf(androidx.compose.ui.geometry.Offset.Zero)
+                }
+                LaunchedEffect(zoomScale) {
+                    if (zoomScale > 1.3f) {
+                        kotlinx.coroutines.delay(450)
+                        onRequestHighRes(zoomScale)
+                    }
+                }
+                val transformState = androidx.compose.foundation.gestures.rememberTransformableState { zoomChange, panChange, _ ->
+                    zoomScale = (zoomScale * zoomChange).coerceIn(1f, 5f)
+                    zoomOffset = if (zoomScale <= 1f) {
+                        androidx.compose.ui.geometry.Offset.Zero
+                    } else zoomOffset + panChange
                 }
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
                         .offset { IntOffset(slideOffsetX.roundToInt(), 0) }
                         .padding(horizontal = 24.dp, vertical = 16.dp)
-                        .graphicsLayer { renderEffect = colorEffect },
+                        .onSizeChanged { rowSize = it }
+                        .androidx.compose.foundation.gestures.transformable(transformState)
+                        .graphicsLayer {
+                            renderEffect = colorEffect
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = zoomOffset.x
+                            translationY = zoomOffset.y
+                        },
                     horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -530,6 +622,18 @@ fun ReaderScreen(
                                     enabled = !isConverting,
                                     onClick = onConvertToEditablePdf
                                 )
+                                if (isConverting) {
+                                    Spacer(Modifier.height(12.dp))
+                                    Text(
+                                        "取消识别",
+                                        style = AppleType.subheadline,
+                                        color = palette.secondaryLabel,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onCancelConvert() }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -1746,6 +1850,8 @@ fun ReaderScreen(
             }
         }
     }
+        }
+    }
 }
 
 @Composable
@@ -2077,12 +2183,25 @@ private fun ReflowPageColumn(
             .removePrefix("[[IMG:").removeSuffix("]]")
             .takeIf { block.text.trim().startsWith("[[IMG:") }
         if (imageName != null && imageBaseDir != null) {
-            val bitmap = remember(imageName, imageBaseDir) {
-                runCatching {
-                    android.graphics.BitmapFactory.decodeFile(
-                        java.io.File(imageBaseDir, imageName).absolutePath
-                    )
-                }.getOrNull()
+            var bitmap by remember(imageName, imageBaseDir) {
+                mutableStateOf<android.graphics.Bitmap?>(null)
+            }
+            LaunchedEffect(imageName, imageBaseDir) {
+                bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        val path = java.io.File(imageBaseDir, imageName).absolutePath
+                        val bounds = android.graphics.BitmapFactory.Options()
+                            .apply { inJustDecodeBounds = true }
+                        android.graphics.BitmapFactory.decodeFile(path, bounds)
+                        var sample = 1
+                        while (bounds.outWidth / sample > 1600) sample *= 2
+                        android.graphics.BitmapFactory.decodeFile(
+                            path,
+                            android.graphics.BitmapFactory.Options()
+                                .apply { inSampleSize = sample }
+                        )
+                    }.getOrNull()
+                }
             }
             if (bitmap != null) {
                 Image(
@@ -2174,257 +2293,6 @@ private fun ReflowPageColumn(
 }
 
 /** One display unit: a paragraph, a heading, or one bilingual sentence. */
-private data class DisplayBlock(
-    val id: String,
-    val text: String,
-    val headingLevel: Int,
-    val pageIndex: Int,
-    val isChineseSentence: Boolean = false,
-    val indent: Boolean = false,
-    val spacingAfterDp: Float = 14f
-)
-
-private data class Pagination(
-    val leftPages: List<List<DisplayBlock>>,
-    val rightPages: List<List<DisplayBlock>>
-)
-
-/**
- * Turn extracted paragraphs into display blocks. With bilingual interleave
- * on, an English paragraph followed by its Chinese translation is paired
- * sentence by sentence: English sentence, Chinese sentence, and so on.
- */
-private fun buildDisplayBlocks(
-    paragraphs: List<EditableParagraph>,
-    interleave: Boolean,
-    smart: Boolean
-): List<DisplayBlock> {
-    fun cleaned(para: EditableParagraph): String =
-        if (smart) SmartTypesetter.cleanText(para.text, para.headingLevel > 0) else para.text.trim()
-
-    val blocks = mutableListOf<DisplayBlock>()
-    var i = 0
-    while (i < paragraphs.size) {
-        val para = paragraphs[i]
-        val next = paragraphs.getOrNull(i + 1)
-        val paraText = cleaned(para)
-        if (paraText.isBlank()) {
-            i++
-            continue
-        }
-        val canPair = interleave && next != null &&
-            para.headingLevel == 0 && next.headingLevel == 0 &&
-            !SmartTypesetter.isChineseDominant(paraText) &&
-            SmartTypesetter.isChineseDominant(cleaned(next))
-        if (canPair && next != null) {
-            val english = splitEnglishSentences(paraText)
-            val chinese = splitChineseSentences(cleaned(next))
-            val pairs = maxOf(english.size, chinese.size)
-            for (index in 0 until pairs) {
-                if (index < english.size) {
-                    blocks.add(
-                        DisplayBlock(
-                            id = "${para.id}_en$index",
-                            text = english[index],
-                            headingLevel = 0,
-                            pageIndex = para.pageIndex,
-                            spacingAfterDp = 5f
-                        )
-                    )
-                }
-                if (index < chinese.size) {
-                    blocks.add(
-                        DisplayBlock(
-                            id = "${next.id}_zh$index",
-                            text = chinese[index],
-                            headingLevel = 0,
-                            pageIndex = next.pageIndex,
-                            isChineseSentence = true,
-                            spacingAfterDp = 16f
-                        )
-                    )
-                }
-            }
-            i += 2
-        } else {
-            blocks.add(
-                DisplayBlock(
-                    id = para.id,
-                    text = paraText,
-                    headingLevel = para.headingLevel,
-                    pageIndex = para.pageIndex,
-                    indent = SmartTypesetter.isChineseDominant(paraText),
-                    spacingAfterDp = if (para.headingLevel > 0) 10f else 14f
-                )
-            )
-            i++
-        }
-    }
-    return blocks
-}
-
-private fun splitEnglishSentences(text: String): List<String> {
-    // Protect abbreviations and initials from being treated as sentence ends.
-    val protected = text
-        .replace(Regex("(?i)\\b(Mr|Mrs|Ms|Dr|St|Prof|Sr|Jr|vs|etc)\\."), "$1\u0001")
-        .replace(Regex("\\b([A-Z])\\.(?=[A-Z])"), "$1\u0001")
-        .replace(Regex("(\\d)\\.(\\d)"), "$1\u0001$2")
-    return protected
-        .split(Regex("(?<=[.!?])\\s+(?=[\"“'‘(A-Z0-9])"))
-        .map { it.replace('\u0001', '.').trim() }
-        .filter { it.isNotEmpty() }
-}
-
-private fun splitChineseSentences(text: String): List<String> {
-    val sentences = mutableListOf<String>()
-    val current = StringBuilder()
-    for (ch in text) {
-        current.append(ch)
-        if (ch in "。！？；…") {
-            sentences.add(current.toString().trim())
-            current.clear()
-        }
-    }
-    if (current.isNotBlank()) sentences.add(current.toString().trim())
-    // Closing quotes belong to the sentence before them.
-    val merged = mutableListOf<String>()
-    for (sentence in sentences) {
-        if ((sentence == "”" || sentence == "’" || sentence == "」") && merged.isNotEmpty()) {
-            merged[merged.lastIndex] = merged.last() + sentence
-        } else {
-            merged.add(sentence)
-        }
-    }
-    return merged.filter { it.isNotEmpty() }
-}
-
-/**
- * Pack display blocks into screen pages for the whole book. Heights are
- * estimated from character widths (fast enough to re-paginate a full book
- * on every font change) with a safety margin so a page never overflows.
- * A block that does not fit moves to the next page; a long block splits
- * across pages with widow/orphan control (never one stranded line).
- */
-private fun paginateBlocksEstimated(
-    blocks: List<DisplayBlock>,
-    textWidthDp: Float,
-    textHeightDp: Float,
-    typography: ReflowTypographyConfig,
-    fontScale: Float
-): List<List<DisplayBlock>> {
-    if (blocks.isEmpty() || textHeightDp <= 0f) return listOf(emptyList())
-    val capacity = textHeightDp * 0.94f
-    val lineHeightDp = typography.fontSizeSp * typography.lineHeightMultiplier * fontScale
-
-    fun charWidthEm(ch: Char): Float = when {
-        ch == ' ' -> 0.28f
-        SmartTypesetter.isCjk(ch) -> 1.0f
-        ch in "，。！？；：、…—《》「」『』" -> 1.0f
-        ch in "“”‘’" -> 0.55f
-        ch.isUpperCase() -> 0.68f
-        ch.isDigit() -> 0.56f
-        ch in ".,:;!?'" -> 0.32f
-        ch in "iljtfI.," -> 0.34f
-        ch in "mwMW" -> 0.86f
-        else -> 0.52f
-    }
-
-    fun estimatedHeight(block: DisplayBlock, text: String = block.text): Float {
-        if (text.trim().startsWith("[[IMG:")) return 340f
-        val fontSize = when {
-            block.headingLevel > 0 -> typography.fontSizeSp * 1.38f
-            block.isChineseSentence -> typography.fontSizeSp * 0.96f
-            else -> typography.fontSizeSp
-        } * fontScale
-        val indentDp = (if (block.isChineseSentence) 14f else 0f) +
-            if (block.indent && block.headingLevel == 0) fontSize * 2f else 0f
-        val availableWidth = (textWidthDp - indentDp).coerceAtLeast(1f)
-        val textWidth = text.sumOf { charWidthEm(it).toDouble() }.toFloat() * fontSize
-        // Word wrap wastes a little of each line; headings are centred.
-        val lines = kotlin.math.ceil(textWidth * 1.06f / availableWidth)
-            .toInt().coerceAtLeast(1)
-        val extra = block.spacingAfterDp + if (block.headingLevel > 0) 16f else 0f
-        return lines * lineHeightDp + extra
-    }
-
-    val pages = mutableListOf<List<DisplayBlock>>()
-    var current = mutableListOf<DisplayBlock>()
-    var remaining = capacity
-
-    fun newPage() {
-        if (current.isNotEmpty()) pages.add(current)
-        current = mutableListOf()
-        remaining = capacity
-    }
-
-    for (block in blocks) {
-        var rest = block
-        while (true) {
-            val height = estimatedHeight(rest)
-            when {
-                height <= remaining -> {
-                    current.add(rest)
-                    remaining -= height
-                    break
-                }
-                remaining < lineHeightDp * 2.2f && current.isNotEmpty() -> newPage()
-                height <= capacity && current.isNotEmpty() -> newPage()
-                else -> {
-                    var low = 1
-                    var high = rest.text.length
-                    var best = 1
-                    while (low <= high) {
-                        val mid = (low + high) / 2
-                        if (estimatedHeight(rest, rest.text.substring(0, mid)) <= remaining) {
-                            best = mid
-                            low = mid + 1
-                        } else {
-                            high = mid - 1
-                        }
-                    }
-                    val remainderText = rest.text.substring(best)
-                    if (remainderText.isNotBlank() &&
-                        estimatedHeight(rest, remainderText) < lineHeightDp * 1.6f &&
-                        best > 40
-                    ) {
-                        var lo = 1
-                        var hi = best
-                        var adjusted = best
-                        val target = remaining - lineHeightDp
-                        while (lo <= hi) {
-                            val mid = (lo + hi) / 2
-                            if (estimatedHeight(rest, rest.text.substring(0, mid)) <= target) {
-                                adjusted = mid
-                                lo = mid + 1
-                            } else {
-                                hi = mid - 1
-                            }
-                        }
-                        if (adjusted in 1 until best) best = adjusted
-                    }
-                    val windowStart = (best - 40).coerceAtLeast(1)
-                    val breakAt = rest.text.substring(windowStart, best)
-                        .lastIndexOfAny(charArrayOf(' ', '。', '，', '.', ','))
-                    if (breakAt > 0) best = windowStart + breakAt + 1
-
-                    val head = rest.copy(
-                        id = rest.id + "_a",
-                        text = rest.text.substring(0, best).trim(),
-                        spacingAfterDp = 0f
-                    )
-                    if (head.text.isNotEmpty()) current.add(head)
-                    val tailText = rest.text.substring(best).trim()
-                    newPage()
-                    if (tailText.isEmpty()) break
-                    rest = rest.copy(id = rest.id + "_b", text = tailText, indent = false)
-                }
-            }
-        }
-    }
-    if (current.isNotEmpty() || pages.isEmpty()) pages.add(current)
-    return pages
-}
-
 @Composable
 private fun SelectionActionBar(
     palette: ApplePalette,

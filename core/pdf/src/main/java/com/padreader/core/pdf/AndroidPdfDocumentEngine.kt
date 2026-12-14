@@ -93,11 +93,21 @@ class AndroidPdfDocumentEngine(private val context: Context) : PdfDocumentEngine
             renderMutex.withLock {
                 val r = renderer ?: error("PDF 尚未打开")
                 r.openPage(pageIndex).use { page ->
-                    val w = (region.width() * scale).toInt().coerceAtLeast(1)
-                    val h = (region.height() * scale).toInt().coerceAtLeast(1)
+                    var w = (region.width() * scale).toInt().coerceAtLeast(1)
+                    var h = (region.height() * scale).toInt().coerceAtLeast(1)
+                    val maxPixels = 16_000_000L
+                    if (w.toLong() * h > maxPixels) {
+                        val shrink = kotlin.math.sqrt(maxPixels.toDouble() / (w.toLong() * h))
+                        w = (w * shrink).toInt().coerceAtLeast(1)
+                        h = (h * shrink).toInt().coerceAtLeast(1)
+                    }
                     val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)
-                    val matrix = Matrix().apply { postTranslate(-region.left, -region.top); postScale(scale, scale) }
+                    val effectiveScale = w / region.width().coerceAtLeast(1f)
+                    val matrix = Matrix().apply {
+                        postScale(effectiveScale, effectiveScale)
+                        postTranslate(-region.left * effectiveScale, -region.top * effectiveScale)
+                    }
                     page.render(bitmap, Rect(0, 0, w, h), matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bitmap
                 }
@@ -143,18 +153,136 @@ class AndroidPdfDocumentEngine(private val context: Context) : PdfDocumentEngine
         }
     }
 
-    override suspend fun extractImageRects(pageIndex: Int): List<RectF> = emptyList()
-    override suspend fun getOutline(): List<PdfOutlineNode> = emptyList()
-    override suspend fun search(query: String): List<PdfSearchHit> = emptyList()
+    override suspend fun extractImageRects(pageIndex: Int): List<RectF> = withContext(Dispatchers.IO) {
+        textMutex.withLock {
+            val doc = pdDocument ?: return@withLock emptyList()
+            if (pageIndex < 0 || pageIndex >= doc.numberOfPages) return@withLock emptyList()
+            val rects = mutableListOf<RectF>()
+            runCatching {
+                val page = doc.getPage(pageIndex)
+                val pageHeight = page.mediaBox.height
+                val engine = object : com.tom_roush.pdfbox.contentstream.PDFStreamEngine() {
+                    override fun processOperator(
+                        operator: com.tom_roush.pdfbox.contentstream.operator.Operator,
+                        operands: MutableList<com.tom_roush.pdfbox.cos.COSBase>
+                    ) {
+                        if (operator.name == "Do" && operands.isNotEmpty()) {
+                            val name = operands[0] as? com.tom_roush.pdfbox.cos.COSName
+                            val xObject = name?.let {
+                                runCatching { resources.getXObject(it) }.getOrNull()
+                            }
+                            if (xObject is com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject) {
+                                val ctm = graphicsState.currentTransformationMatrix
+                                val x = ctm.translateX
+                                val w = kotlin.math.abs(ctm.scaleX)
+                                val h = kotlin.math.abs(ctm.scaleY)
+                                val top = pageHeight - ctm.translateY - h
+                                if (w > 40f && h > 30f) {
+                                    rects.add(RectF(x, top, x + w, top + h))
+                                }
+                            }
+                        }
+                        super.processOperator(operator, operands)
+                    }
+                }
+                engine.processPage(page)
+            }
+            rects
+        }
+    }
 
-    override fun close() { closeInternal() }
+    /** Extract embedded raster images of a page as JPEG bytes (large ones only). */
+    override suspend fun extractImages(pageIndex: Int): List<ByteArray> = withContext(Dispatchers.IO) {
+        textMutex.withLock {
+            val doc = pdDocument ?: return@withLock emptyList()
+            if (pageIndex < 0 || pageIndex >= doc.numberOfPages) return@withLock emptyList()
+            val images = mutableListOf<ByteArray>()
+            runCatching {
+                val resources = doc.getPage(pageIndex).resources ?: return@runCatching
+                for (name in resources.xObjectNames) {
+                    val xObject = runCatching { resources.getXObject(name) }.getOrNull()
+                    val image = xObject as? com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
+                        ?: continue
+                    if (image.width < 200 || image.height < 150) continue
+                    val bitmap = runCatching { image.image }.getOrNull() ?: continue
+                    val out = java.io.ByteArrayOutputStream()
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)
+                    if (out.size() > 8 * 1024) images.add(out.toByteArray())
+                    if (images.size >= 4) break
+                }
+            }
+            images
+        }
+    }
+    override suspend fun getOutline(): List<PdfOutlineNode> = withContext(Dispatchers.IO) {
+        textMutex.withLock {
+            val doc = pdDocument ?: return@withLock emptyList()
+            val outline = doc.documentCatalog?.documentOutline ?: return@withLock emptyList()
+            fun convert(
+                item: com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
+            ): PdfOutlineNode {
+                val pageIndex = runCatching {
+                    val page = item.findDestinationPage(doc)
+                    if (page != null) doc.pages.indexOf(page) else -1
+                }.getOrDefault(-1)
+                val children = mutableListOf<PdfOutlineNode>()
+                var child = item.firstChild
+                while (child != null) {
+                    children.add(convert(child))
+                    child = child.nextSibling
+                }
+                return PdfOutlineNode(item.title.orEmpty(), pageIndex.coerceAtLeast(0), children)
+            }
+            val result = mutableListOf<PdfOutlineNode>()
+            var item = outline.firstChild
+            while (item != null) {
+                result.add(convert(item))
+                item = item.nextSibling
+            }
+            result
+        }
+    }
+
+    override suspend fun search(query: String): List<PdfSearchHit> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext emptyList()
+        textMutex.withLock {
+            val doc = pdDocument ?: return@withLock emptyList()
+            val hits = mutableListOf<PdfSearchHit>()
+            val stripper = PDFTextStripper()
+            for (pageIndex in 0 until doc.numberOfPages) {
+                if (hits.size >= 200) break
+                stripper.startPage = pageIndex + 1
+                stripper.endPage = pageIndex + 1
+                val text = runCatching { stripper.getText(doc) }.getOrDefault("")
+                var from = 0
+                while (true) {
+                    val at = text.indexOf(query, from, ignoreCase = true)
+                    if (at < 0) break
+                    val snippet = text.substring(
+                        (at - 30).coerceAtLeast(0),
+                        (at + query.length + 30).coerceAtMost(text.length)
+                    ).replace("\n", " ")
+                    hits.add(PdfSearchHit(pageIndex, snippet, RectF()))
+                    from = at + query.length
+                    if (hits.size >= 200) break
+                }
+            }
+            hits
+        }
+    }
+
+    override fun close() {
+        // Best-effort: never throw while tearing down, even if a page is
+        // still open on another thread.
+        runCatching { closeInternal() }
+    }
 
     private fun closeInternal() {
         pageCache.evictAll()
         runCatching { pdDocument?.close() }
         pdDocument = null
-        renderer?.close(); renderer = null
-        fileDescriptor?.close(); fileDescriptor = null
+        runCatching { renderer?.close() }; renderer = null
+        runCatching { fileDescriptor?.close() }; fileDescriptor = null
         currentUri = null
     }
 }

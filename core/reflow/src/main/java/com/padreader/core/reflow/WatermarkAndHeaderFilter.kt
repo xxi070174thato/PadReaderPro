@@ -1,9 +1,12 @@
 package com.padreader.core.reflow
 
 /**
- * 智能水印与页眉页脚过滤器：
- * 1. 识别并剔除电子书常见的推广水印（如“更多资料分享”、“微信公众号：XXX”、“关注公众号”、“扫码领取”等）。
- * 2. 识别并剔除页顶/页底孤立页码与跨页重复出现的页眉页脚。
+ * Header/footer and promo-watermark filter.
+ *
+ * Conservative by design: body text must never be deleted. A line is
+ * only removed when it is a page number in the page band, a promo line
+ * that is mostly keyword, or the same short line repeated at the top
+ * or bottom of at least three different pages.
  */
 object WatermarkAndHeaderFilter {
 
@@ -18,31 +21,43 @@ object WatermarkAndHeaderFilter {
     fun isWatermarkOrBoilerplate(text: String, normalizedY: Float): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return true
-
-        // 1. 推广水印关键词命中（短行或位于页顶/页底 14% 区域）
-        if (trimmed.length <= 70 && promoKeywords.any { trimmed.contains(it, ignoreCase = true) }) {
-            return true
-        }
-
-        // 2. 顶部 8.5% 或底部 7.5% 区域内的纯页码或短页眉
-        val inTopBand = normalizedY in 0f..0.085f
-        val inBottomBand = normalizedY in 0.925f..1.0f
-        if ((inTopBand || inBottomBand) && (pageNumberRegex.matches(trimmed) || trimmed.length <= 24)) {
+        val inBand = normalizedY in 0f..0.085f || normalizedY in 0.925f..1.0f
+        if (inBand && pageNumberRegex.matches(trimmed)) return true
+        val keyword = promoKeywords.firstOrNull { trimmed.contains(it, ignoreCase = true) }
+        if (keyword != null && trimmed.length <= 70 &&
+            (inBand || trimmed.length <= keyword.length + 14)
+        ) {
             return true
         }
         return false
     }
 
     /**
-     * 跨页重复文本过滤：若同一短行在全书顶部/底部出现 >= 3 次，视为页眉/页脚或重复水印整本剔除。
+     * Remove lines repeated at the same edge of many pages. Position is
+     * judged per page: the first or last paragraph (by anchorY) of a page
+     * counts as header/footer band. Lines ending in sentence punctuation
+     * or quotes (dialogue like "嗯。") are never removed.
      */
     fun removeRepeatedHeadersFooters(paragraphs: List<EditableParagraph>): List<EditableParagraph> {
-        val freq = paragraphs
-            .filter { it.headingLevel == 0 && it.text.length <= 50 }
-            .groupingBy { it.text.trim() }
-            .eachCount()
-        val repeated = freq.filterValues { it >= 3 }.keys
+        fun normalize(text: String) = text.trim().replace(Regex("\d+"), "#")
+        val byPage = paragraphs.groupBy { it.pageIndex }
+        val edgeIds = HashSet<String>()
+        val pagesByText = mutableMapOf<String, MutableSet<Int>>()
+        for ((page, paras) in byPage) {
+            if (paras.size < 3) continue
+            val sorted = paras.sortedBy { it.anchorY }
+            for (para in listOf(sorted.first(), sorted.last())) {
+                val text = para.text.trim()
+                if (para.headingLevel > 0 || text.length > 50) continue
+                if (text.lastOrNull() in listOf('。', '！', '？', '”', '"', '.', '!', '?')) continue
+                edgeIds.add(para.id)
+                pagesByText.getOrPut(normalize(text)) { mutableSetOf() }.add(page)
+            }
+        }
+        val repeated = pagesByText.filterValues { it.size >= 3 }.keys
         if (repeated.isEmpty()) return paragraphs
-        return paragraphs.filterNot { it.text.trim() in repeated }
+        return paragraphs.filterNot {
+            it.id in edgeIds && normalize(it.text) in repeated
+        }
     }
 }

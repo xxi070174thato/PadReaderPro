@@ -76,10 +76,14 @@ class MainActivity : ComponentActivity() {
     }
     var onVolumePageTurn: ((Boolean) -> Unit)? = null
     private var wifiServer: WifiTransferServer? = null
+    private lateinit var pdfEngine: AndroidPdfDocumentEngine
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (stylusController?.handleKeyEvent(event) == true) return true
-        if (event.action == KeyEvent.ACTION_DOWN && onVolumePageTurn != null) {
+        val focused = currentFocus
+        val typing = focused is android.widget.EditText ||
+            focused?.javaClass?.name?.contains("TextField") == true
+        if (event.action == KeyEvent.ACTION_DOWN && onVolumePageTurn != null && !typing) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT,
                 KeyEvent.KEYCODE_SPACE -> { onVolumePageTurn?.invoke(true); return true }
@@ -97,8 +101,14 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onStop() {
+        super.onStop()
+        wifiServer?.stop()
+    }
+
     override fun onDestroy() {
         wifiServer?.stop()
+        if (::pdfEngine.isInitialized) runCatching { pdfEngine.close() }
         super.onDestroy()
     }
 
@@ -119,11 +129,13 @@ class MainActivity : ComponentActivity() {
                 val bookId = UUID.randomUUID().toString()
                 when {
                     format == "PDF" -> {
-                        val meta = pdfEngine.open(uri)
+                        val pageCount = pdfPageCount(uri)
+                        val size = contentResolver.openAssetFileDescriptor(uri, "r")
+                            ?.use { it.length } ?: -1L
                         dao.upsertBook(
                             BookEntity(
-                                bookId, meta.title, uri.toString(), null,
-                                meta.fileSizeBytes, meta.pageCount, format = "PDF"
+                                bookId, fileName.substringBeforeLast('.'), uri.toString(), null,
+                                size, pageCount, format = "PDF"
                             )
                         )
                     }
@@ -155,15 +167,23 @@ class MainActivity : ComponentActivity() {
         bytes: ByteArray
     ): Boolean {
         val format = EbookParsers.formatOf(fileName) ?: return false
-        if (format == "PDF") return false
         return runCatching {
             withContext(Dispatchers.IO) {
                 val bookId = UUID.randomUUID().toString()
                 // Persist the uploaded file so the book survives restarts.
                 val dir = File(filesDir, "imports").apply { mkdirs() }
-                val file = File(dir, "${bookId}_$fileName")
+                val file = File(dir, "${bookId}_" + sanitizeFileName(File(fileName).name))
                 file.writeBytes(bytes)
-                if (format in EbookParsers.COMIC_FORMATS) {
+                if (format == "PDF") {
+                    val pageCount = pdfPageCount(file)
+                    dao.upsertBook(
+                        BookEntity(
+                            bookId, fileName.substringBeforeLast('.'),
+                            Uri.fromFile(file).toString(), null,
+                            bytes.size.toLong(), pageCount, format = "PDF"
+                        )
+                    )
+                } else if (format in EbookParsers.COMIC_FORMATS) {
                     val pages = extractComicPages(bookId, format, bytes)
                     require(pages > 0)
                     saveCoverCache(bookId, comicPageFile(bookId, 0))
@@ -219,7 +239,7 @@ class MainActivity : ComponentActivity() {
     ): String {
         val root = JSONObject()
         root.put("app", "PadReaderPro")
-        root.put("version", 1)
+        root.put("version", 2)
         val bookArr = JSONArray()
         for (book in books) {
             bookArr.put(JSONObject().apply {
@@ -233,10 +253,12 @@ class MainActivity : ComponentActivity() {
         }
         root.put("books", bookArr)
         val titleById = books.associate { it.id to it.title }
+        val formatById = books.associate { it.id to it.format }
         val highlightArr = JSONArray()
         for (h in dao.allHighlights()) {
             highlightArr.put(JSONObject().apply {
                 put("bookTitle", titleById[h.bookId] ?: "")
+                put("bookFormat", formatById[h.bookId] ?: "")
                 put("pageIndex", h.pageIndex)
                 put("selectedText", h.selectedText)
                 put("colorArgb", h.colorArgb)
@@ -253,6 +275,35 @@ class MainActivity : ComponentActivity() {
             })
         }
         root.put("vocab", vocabArr)
+        val bookmarkArr = JSONArray()
+        for (bm in dao.allBookmarks()) {
+            bookmarkArr.put(JSONObject().apply {
+                put("bookTitle", titleById[bm.bookId] ?: "")
+                put("bookFormat", formatById[bm.bookId] ?: "")
+                put("pageIndex", bm.pageIndex)
+                put("label", bm.label)
+            })
+        }
+        root.put("bookmarks", bookmarkArr)
+        val annotationArr = JSONArray()
+        for (an in dao.allAnnotations()) {
+            annotationArr.put(JSONObject().apply {
+                put("bookTitle", titleById[an.bookId] ?: "")
+                put("bookFormat", formatById[an.bookId] ?: "")
+                put("pageIndex", an.pageIndex)
+                put("strokesJson", an.strokesJson)
+            })
+        }
+        root.put("annotations", annotationArr)
+        val statArr = JSONArray()
+        for (st in dao.allStats()) {
+            statArr.put(JSONObject().apply {
+                put("date", st.date)
+                put("bookTitle", titleById[st.bookId] ?: "")
+                put("seconds", st.seconds)
+            })
+        }
+        root.put("stats", statArr)
         return root.toString(2)
     }
 
@@ -262,12 +313,21 @@ class MainActivity : ComponentActivity() {
         json: String
     ): Int {
         val root = JSONObject(json)
+        require(root.optInt("version", 1) <= 2) { "备份版本过新，请升级应用" }
         var count = 0
         val byTitle = books.associateBy { it.title }
+        val byTitleFormat = books.associateBy { it.title + "|" + it.format }
+        fun findBook(title: String, format: String): BookEntity? =
+            byTitleFormat[title + "|" + format] ?: byTitle[title]
+        val existingHighlights = dao.getAllHighlights()
+            .map { it.bookId + "|" + it.pageIndex + "|" + it.selectedText }.toHashSet()
+        val existingVocab = dao.getAllVocab().map { it.word.lowercase() }.toHashSet()
         val highlights = root.optJSONArray("highlights") ?: JSONArray()
         for (i in 0 until highlights.length()) {
             val h = highlights.getJSONObject(i)
-            val book = byTitle[h.optString("bookTitle")] ?: continue
+            val book = findBook(h.optString("bookTitle"), h.optString("bookFormat")) ?: continue
+            val highlightKey = book.id + "|" + h.optInt("pageIndex") + "|" + h.optString("selectedText")
+            if (!existingHighlights.add(highlightKey)) continue
             dao.insertHighlight(
                 HighlightEntity(
                     bookId = book.id,
@@ -282,6 +342,7 @@ class MainActivity : ComponentActivity() {
         val vocab = root.optJSONArray("vocab") ?: JSONArray()
         for (i in 0 until vocab.length()) {
             val v = vocab.getJSONObject(i)
+            if (!existingVocab.add(v.optString("word").lowercase())) continue
             dao.insertVocab(
                 VocabEntity(
                     word = v.optString("word"),
@@ -294,9 +355,32 @@ class MainActivity : ComponentActivity() {
         val bookArr = root.optJSONArray("books") ?: JSONArray()
         for (i in 0 until bookArr.length()) {
             val b = bookArr.getJSONObject(i)
-            val book = byTitle[b.optString("title")] ?: continue
+            val book = findBook(b.optString("title"), b.optString("format")) ?: continue
             val collection = b.optString("collection")
             if (collection.isNotBlank()) dao.updateCollection(book.id, collection)
+            if (b.optBoolean("isFavorite")) dao.updateFavorite(book.id, true)
+        }
+        val bookmarks = root.optJSONArray("bookmarks") ?: JSONArray()
+        for (i in 0 until bookmarks.length()) {
+            val bm = bookmarks.getJSONObject(i)
+            val book = findBook(bm.optString("bookTitle"), bm.optString("bookFormat")) ?: continue
+            dao.insertBookmark(
+                BookmarkEntity(
+                    bookId = book.id,
+                    pageIndex = bm.optInt("pageIndex"),
+                    label = bm.optString("label")
+                )
+            )
+            count++
+        }
+        val annotations = root.optJSONArray("annotations") ?: JSONArray()
+        for (i in 0 until annotations.length()) {
+            val an = annotations.getJSONObject(i)
+            val book = findBook(an.optString("bookTitle"), an.optString("bookFormat")) ?: continue
+            dao.saveAnnotation(
+                AnnotationEntity(book.id, an.optInt("pageIndex"), an.optString("strokesJson"))
+            )
+            count++
         }
         return count
     }
@@ -337,6 +421,51 @@ class MainActivity : ComponentActivity() {
         }.getOrDefault(emptyList())
     }
 
+    private fun sanitizeFileName(name: String): String =
+        name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "book" }
+
+    /** Write to public Downloads via MediaStore (scoped-storage safe). */
+    private fun writeToDownloads(fileName: String, mimeType: String, bytes: ByteArray): Boolean {
+        return runCatching {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, sanitizeFileName(fileName))
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(
+                    android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_DOWNLOADS
+                )
+            }
+            values.put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+            val uri = contentResolver.insert(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+            ) ?: return false
+            try {
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: error("无法写入下载目录")
+                values.clear()
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                true
+            } catch (e: Exception) {
+                runCatching { contentResolver.delete(uri, null, null) }
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    /** Page count via a throwaway PdfRenderer; never touches the reader engine. */
+    private fun pdfPageCount(file: File): Int =
+        android.os.ParcelFileDescriptor.open(
+            file, android.os.ParcelFileDescriptor.MODE_READ_ONLY
+        ).use { fd ->
+            android.graphics.pdf.PdfRenderer(fd).use { it.pageCount }
+        }
+
+    private fun pdfPageCount(uri: Uri): Int =
+        (contentResolver.openFileDescriptor(uri, "r") ?: error("无法打开 PDF")).use { fd ->
+            android.graphics.pdf.PdfRenderer(fd).use { it.pageCount }
+        }
+
     private fun queryDisplayName(uri: Uri): String? =
         contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
@@ -362,43 +491,64 @@ class MainActivity : ComponentActivity() {
         runCatching { if (imageFile.exists()) saveCoverCache(bookId, imageFile.readBytes()) }
     }
 
-    /** Extract CBZ/CBR image pages in reading order; returns page count. */
+    /**
+     * Extract CBZ/CBR image pages in reading order; returns page count.
+     * Two passes: first collect and sort entry names, then stream each
+     * page straight to disk so a huge comic never sits in memory.
+     */
     private fun extractComicPages(bookId: String, format: String, bytes: ByteArray): Int {
         val imageExt = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
-        val images = mutableListOf<Pair<String, ByteArray>>()
+        fun isImage(name: String) =
+            name.substringAfterLast('.', "").lowercase() in imageExt &&
+                !name.contains("__MACOSX")
         if (format == "CBZ") {
+            val names = mutableListOf<String>()
             java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zip ->
                 var entry = zip.nextEntry
                 while (entry != null) {
-                    if (!entry.isDirectory && entry.name.substringAfterLast('.', "").lowercase() in imageExt &&
-                        !entry.name.contains("__MACOSX")
-                    ) {
-                        images.add(entry.name to zip.readBytes())
+                    if (!entry.isDirectory && isImage(entry.name)) names.add(entry.name)
+                    entry = zip.nextEntry
+                }
+            }
+            val sorted = names.sortedWith(naturalOrderComparator())
+            val indexByName = sorted.withIndex().associate { it.value to it.index }
+            java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zip ->
+                var entry = zip.nextEntry
+                while (entry != null) {
+                    val index = indexByName[entry.name]
+                    if (index != null && !entry.isDirectory) {
+                        comicPageFile(bookId, index).outputStream().use { out ->
+                            zip.copyTo(out, 64 * 1024)
+                        }
                     }
                     entry = zip.nextEntry
                 }
             }
-        } else { // CBR via junrar
-            val temp = File(cacheDir, "import_$bookId.cbr")
-            temp.writeBytes(bytes)
-            try {
-                com.github.junrar.Archive(temp).use { archive ->
-                    for (header in archive.fileHeaders) {
-                        val name = header.fileName
-                        if (!header.isDirectory && name.substringAfterLast('.', "").lowercase() in imageExt) {
-                            val out = java.io.ByteArrayOutputStream()
-                            archive.extractFile(header, out)
-                            images.add(name to out.toByteArray())
-                        }
+            return sorted.size
+        }
+        // CBR via junrar: stream each page to disk in sorted order.
+        val temp = File(cacheDir, "import_$bookId.cbr")
+        temp.writeBytes(bytes)
+        try {
+            val names = com.github.junrar.Archive(temp).use { archive ->
+                archive.fileHeaders
+                    .filter { !it.isDirectory && isImage(it.fileName) }
+                    .map { it.fileName }
+            }
+            val sorted = names.sortedWith(naturalOrderComparator())
+            com.github.junrar.Archive(temp).use { archive ->
+                val byName = archive.fileHeaders.associateBy { it.fileName }
+                sorted.forEachIndexed { index, name ->
+                    val header = byName[name] ?: return@forEachIndexed
+                    comicPageFile(bookId, index).outputStream().use { out ->
+                        archive.extractFile(header, out)
                     }
                 }
-            } finally {
-                temp.delete()
             }
+            return sorted.size
+        } finally {
+            temp.delete()
         }
-        val sorted = images.sortedWith(compareBy(naturalOrderComparator()) { it.first })
-        sorted.forEachIndexed { index, (_, data) -> comicPageFile(bookId, index).writeBytes(data) }
-        return sorted.size
     }
 
     private fun naturalOrderComparator(): Comparator<String> = Comparator { a, b ->
@@ -421,7 +571,12 @@ class MainActivity : ComponentActivity() {
         // Prefer the highest refresh rate the panel offers (120/144Hz tablets).
         runCatching {
             val display = if (android.os.Build.VERSION.SDK_INT >= 30) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
-            val best = display?.supportedModes?.maxByOrNull { it.refreshRate }
+            val current = display?.mode
+            val best = display?.supportedModes
+                ?.filter { current == null ||
+                    (it.physicalWidth == current.physicalWidth &&
+                        it.physicalHeight == current.physicalHeight) }
+                ?.maxByOrNull { it.refreshRate }
             if (best != null) {
                 val attrs = window.attributes
                 attrs.preferredDisplayModeId = best.modeId
@@ -430,7 +585,8 @@ class MainActivity : ComponentActivity() {
         }
         val db = ReaderDatabase.getInstance(applicationContext)
         val dao = db.readerDao()
-        val pdfEngine = AndroidPdfDocumentEngine(applicationContext)
+        val repository = BookRepository(dao, filesDir)
+        pdfEngine = AndroidPdfDocumentEngine(applicationContext)
         val layoutAnalyzer = NativeLayoutAnalyzer()
         val editablePdfBuilder = EditablePdfBuilder(applicationContext)
         val ocrEngine = MlKitChineseOcrEngine()
@@ -486,7 +642,9 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 val navController = rememberNavController()
-                val books by dao.observeAllBooks().collectAsState(initial = emptyList())
+                val libraryViewModel = remember { LibraryViewModel(dao, repository) }
+                val readerViewModel = remember { ReaderViewModel(repository) }
+                val books by libraryViewModel.books.collectAsState()
                 val stats by dao.observeStats().collectAsState(initial = emptyList())
                 var wifiAddress by remember { mutableStateOf<String?>(null) }
                 val appPrefs = remember {
@@ -530,8 +688,10 @@ class MainActivity : ComponentActivity() {
                                             val bookId = UUID.randomUUID().toString()
                                             when {
                                                 format == "PDF" -> {
-                                                    val meta = pdfEngine.open(uri)
-                                                    dao.upsertBook(BookEntity(bookId, meta.title, uri.toString(), null, meta.fileSizeBytes, meta.pageCount, format = "PDF"))
+                                                    val pageCount = pdfPageCount(uri)
+                                                    val size = contentResolver.openAssetFileDescriptor(uri, "r")
+                                                        ?.use { it.length } ?: -1L
+                                                    dao.upsertBook(BookEntity(bookId, fileName.substringBeforeLast('.'), uri.toString(), null, size, pageCount, format = "PDF"))
                                                 }
                                                 format in EbookParsers.COMIC_FORMATS -> {
                                                     val bytes = readUriBytes(uri)
@@ -569,13 +729,9 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             },
-                            onOpenBook = { book -> activeBook = book; navController.navigate("reader") },
-                            onToggleFavorite = { book ->
-                                scope.launch { dao.updateFavorite(book.id, !book.isFavorite) }
-                            },
-                            onRenameBook = { book, name ->
-                                scope.launch { dao.updateTitle(book.id, name) }
-                            },
+                            onOpenBook = { book -> activeBook = book; navController.navigate("reader/${book.id}") },
+                            onToggleFavorite = { book -> libraryViewModel.toggleFavorite(book) },
+                            onRenameBook = { book, name -> libraryViewModel.rename(book, name) },
                             onSetCustomCover = { book, uri ->
                                 scope.launch {
                                     runCatching {
@@ -618,33 +774,27 @@ class MainActivity : ComponentActivity() {
                             onDeleteBook = { book ->
                                 scope.launch {
                                     withContext(Dispatchers.IO) {
-                                        dao.deleteBook(book.id)
-                                        dao.deleteReflowCache(book.id)
-                                        dao.deleteBookmarksOf(book.id)
-                                        dao.deleteHighlightsOf(book.id)
-                                        dao.deleteAnnotationsOf(book.id)
-                                        File(filesDir, "custom_covers/${book.id}.jpg").delete()
+                                        repository.deleteBook(book)
                                         File(cacheDir, "book_covers/${book.id}.jpg").delete()
                                         File(filesDir, "comics/${book.id}").deleteRecursively()
                                     }
                                 }
                             },
-                            onSetCollection = { book, name ->
-                                scope.launch { dao.updateCollection(book.id, name) }
-                            },
+                            onSetCollection = { book, name -> libraryViewModel.setCollection(book, name) },
                             onBackupExport = {
                                 scope.launch {
                                     runCatching {
                                         val json = withContext(Dispatchers.IO) {
                                             buildBackupJson(dao, books)
                                         }
-                                        val dir = File(
-                                            android.os.Environment.getExternalStoragePublicDirectory(
-                                                android.os.Environment.DIRECTORY_DOWNLOADS
-                                            ), ""
-                                        )
-                                        val file = File(dir, "PadReaderPro-backup.json")
-                                        withContext(Dispatchers.IO) { file.writeText(json) }
+                                        val ok = withContext(Dispatchers.IO) {
+                                            writeToDownloads(
+                                                "PadReaderPro-backup.json",
+                                                "application/json",
+                                                json.toByteArray(Charsets.UTF_8)
+                                            )
+                                        }
+                                        require(ok) { "写入下载目录失败" }
                                         Toast.makeText(
                                             this@MainActivity,
                                             "备份已保存到下载文件夹：PadReaderPro-backup.json",
@@ -679,8 +829,11 @@ class MainActivity : ComponentActivity() {
                                 scope.launch {
                                     wifiAddress = withContext(Dispatchers.IO) {
                                         wifiServer?.stop()
-                                        val server = WifiTransferServer { fileName, bytes ->
+                                        val server = WifiTransferServer(cacheDir) { fileName, file ->
                                             scope.launch {
+                                                val bytes = withContext(Dispatchers.IO) {
+                                                    file.readBytes().also { file.delete() }
+                                                }
                                                 val ok = importBytes(dao, fileName, bytes)
                                                 withContext(Dispatchers.Main) {
                                                     Toast.makeText(
@@ -702,8 +855,9 @@ class MainActivity : ComponentActivity() {
                             },
                         )
                     }
-                    composable("reader") {
-                        val book = activeBook
+                    composable("reader/{bookId}") { backStackEntry ->
+                        val routeBookId = backStackEntry.arguments?.getString("bookId")
+                        val book = books.firstOrNull { it.id == routeBookId } ?: activeBook
                         if (book != null) {
                             var currentPage by remember(book.id) { mutableIntStateOf(book.currentPage) }
                             val isReflowOnly = book.format in EbookParsers.TEXT_FORMATS
@@ -713,12 +867,58 @@ class MainActivity : ComponentActivity() {
                                     else runCatching { ReadingMode.valueOf(book.readingMode) }.getOrDefault(ReadingMode.ORIGINAL)
                                 )
                             }
-                            var preset by remember { mutableStateOf(BackgroundPreset.WARM_PAPER) }
-                            var pageTurnMode by remember { mutableStateOf(PageTurnMode.CURL_3D) }
+                            val readerPrefs = remember {
+                                getSharedPreferences("reader_prefs", MODE_PRIVATE)
+                            }
+                            var preset by remember {
+                                mutableStateOf(
+                                    runCatching {
+                                        BackgroundPreset.valueOf(
+                                            readerPrefs.getString("preset", "") ?: ""
+                                        )
+                                    }.getOrDefault(BackgroundPreset.WARM_PAPER)
+                                )
+                            }
+                            var pageTurnMode by remember {
+                                mutableStateOf(
+                                    runCatching {
+                                        PageTurnMode.valueOf(
+                                            readerPrefs.getString("page_turn", "") ?: ""
+                                        )
+                                    }.getOrDefault(PageTurnMode.CURL_3D)
+                                )
+                            }
+                            LaunchedEffect(preset, pageTurnMode) {
+                                readerPrefs.edit()
+                                    .putString("preset", preset.name)
+                                    .putString("page_turn", pageTurnMode.name)
+                                    .apply()
+                            }
                             val smallestWidthDp = resources.configuration.smallestScreenWidthDp
                             var typography by remember {
                                 mutableStateOf(
-                                    when {
+                                    runCatching {
+                                        val saved = readerPrefs.getString("typography", null)
+                                        if (saved.isNullOrBlank()) null else {
+                                            val o = JSONObject(saved)
+                                            ReflowTypographyConfig(
+                                                fontSizeSp = o.optDouble("fontSizeSp", 19.0).toFloat(),
+                                                fontFamily = runCatching {
+                                                    com.padreader.core.reflow.ReaderFontFamily
+                                                        .valueOf(o.optString("fontFamily"))
+                                                }.getOrDefault(
+                                                    com.padreader.core.reflow.ReaderFontFamily.MISANS
+                                                ),
+                                                lineHeightMultiplier = o.optDouble("lineHeight", 1.65).toFloat(),
+                                                paragraphSpacingDp = o.optDouble("paraSpacing", 14.0).toFloat(),
+                                                horizontalMarginDp = o.optDouble("hMargin", 44.0).toFloat(),
+                                                verticalMarginDp = o.optDouble("vMargin", 28.0).toFloat(),
+                                                continuousScroll = o.optBoolean("continuous"),
+                                                bilingualInterleave = o.optBoolean("bilingual", true),
+                                                smartTypesetting = o.optBoolean("smart", true)
+                                            )
+                                        }
+                                    }.getOrNull() ?: when {
                                         smallestWidthDp >= 800 -> ReflowTypographyConfig(
                                             fontSizeSp = 20f, horizontalMarginDp = 52f,
                                             verticalMarginDp = 32f
@@ -733,10 +933,26 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
                             }
+                            LaunchedEffect(typography) {
+                                val o = JSONObject().apply {
+                                    put("fontSizeSp", typography.fontSizeSp.toDouble())
+                                    put("fontFamily", typography.fontFamily.name)
+                                    put("lineHeight", typography.lineHeightMultiplier.toDouble())
+                                    put("paraSpacing", typography.paragraphSpacingDp.toDouble())
+                                    put("hMargin", typography.horizontalMarginDp.toDouble())
+                                    put("vMargin", typography.verticalMarginDp.toDouble())
+                                    put("continuous", typography.continuousScroll)
+                                    put("bilingual", typography.bilingualInterleave)
+                                    put("smart", typography.smartTypesetting)
+                                }
+                                readerPrefs.edit().putString("typography", o.toString()).apply()
+                            }
                             var stylusEnabled by remember { mutableStateOf(true) }
                             var editableParagraphs by remember(book.id) { mutableStateOf<List<EditableParagraph>>(emptyList()) }
                             var isConverting by remember { mutableStateOf(false) }
                             var convertProgressText by remember { mutableStateOf("") }
+                            var convertJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+                            var strokeSaveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
                             val bookmarks by dao.observeBookmarks(book.id).collectAsState(initial = emptyList())
                             val highlights by dao.observeHighlights(book.id).collectAsState(initial = emptyList())
                             val vocab by dao.observeVocab().collectAsState(initial = emptyList())
@@ -758,56 +974,103 @@ class MainActivity : ComponentActivity() {
                             LaunchedEffect(book.id) {
                                 while (true) {
                                     kotlinx.coroutines.delay(30_000)
-                                    val date = java.text.SimpleDateFormat(
-                                        "yyyy-MM-dd", java.util.Locale.getDefault()
-                                    ).format(java.util.Date())
+                                    if (!lifecycle.currentState.isAtLeast(
+                                            androidx.lifecycle.Lifecycle.State.RESUMED
+                                        )
+                                    ) continue
+                                    val date = java.time.LocalDate.now().toString()
                                     dao.addReadingSeconds(date, book.id, 30)
                                 }
                             }
                             DisposableEffect(book.id, volumeKeys) {
                                 volumeKeysTurnPage = volumeKeys
                                 onVolumePageTurn = { forward ->
-                                    currentPage = if (forward) {
-                                        (currentPage + 1).coerceAtMost((book.totalPages - 1).coerceAtLeast(0))
-                                    } else {
-                                        (currentPage - 1).coerceAtLeast(0)
-                                    }
+                                    turnForward = forward
+                                    turnSignal++
                                 }
                                 onDispose { onVolumePageTurn = null }
                             }
                             val fontPrefs = remember { getSharedPreferences("reader_prefs", android.content.Context.MODE_PRIVATE) }
                             var customFontPath by remember {
-                                mutableStateOf(File(filesDir, "custom_font").takeIf { it.exists() }?.absolutePath)
+                                mutableStateOf(
+                                    fontPrefs.getString("custom_font_path", null)
+                                        ?.takeIf { File(it).exists() }
+                                        ?: File(filesDir, "custom_font")
+                                            .takeIf { it.exists() }?.absolutePath
+                                )
                             }
                             var customFontName by remember {
                                 mutableStateOf(fontPrefs.getString("custom_font_name", null))
+                            }
+                            var turnSignal by remember { mutableStateOf(0) }
+                            var turnForward by remember { mutableStateOf(true) }
+                            var readerError by remember { mutableStateOf<String?>(null) }
+                            var pageImageRects by remember {
+                                mutableStateOf<List<android.graphics.RectF>>(emptyList())
                             }
                             var leftBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
                             var rightBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
 
                             // 启动时自动加载已缓存的全书可编辑段落
                             LaunchedEffect(book.id) {
-                                val cached = dao.getAllReflowCache(book.id, "EDITABLE_V2")
-                                if (cached.isNotEmpty()) {
-                                    editableParagraphs = decodeCachedParagraphs(cached)
-                                }
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        val cached = dao.getAllReflowCache(book.id, "EDITABLE_V2")
+                                        if (cached.isNotEmpty()) decodeCachedParagraphs(cached)
+                                        else emptyList()
+                                    }
+                                }.onSuccess { if (it.isNotEmpty()) editableParagraphs = it }
+                                    .onFailure {
+                                        if (it is kotlinx.coroutines.CancellationException) throw it
+                                        readerError = "缓存读取失败：${it.message}"
+                                    }
                             }
 
                             DisposableEffect(book.id, book.totalPages, stylusEnabled) {
                                 stylusController = StylusPageController(
                                     configProvider = { StylusMappingConfig(enabled = stylusEnabled) },
-                                    onPrevPage = { currentPage = (currentPage - 1).coerceAtLeast(0) },
-                                    onNextPage = { currentPage = (currentPage + 1).coerceAtMost((book.totalPages - 1).coerceAtLeast(0)) }
+                                    onPrevPage = { turnForward = false; turnSignal++ },
+                                    onNextPage = { turnForward = true; turnSignal++ }
                                 )
                                 onDispose { stylusController = null }
                             }
 
                             LaunchedEffect(book.id, currentPage) {
+                              runCatching {
                                 when {
                                     book.format == "PDF" -> {
                                         pdfEngine.open(Uri.parse(book.uriString))
-                                        leftBmp = pdfEngine.renderPage(currentPage, 1400, 1900)
-                                        rightBmp = if (currentPage + 1 < book.totalPages) pdfEngine.renderPage(currentPage + 1, 1400, 1900) else null
+                                        val metrics = resources.displayMetrics
+                                        val pageSize = pdfEngine.getPageSize(currentPage)
+                                        val aspect = if (pageSize.width > 0) {
+                                            pageSize.height / pageSize.width
+                                        } else 1.36f
+                                        val renderW = metrics.widthPixels.coerceIn(1200, 2400)
+                                        val renderH = (renderW * aspect).toInt()
+                                            .coerceIn(400, 3400)
+                                        leftBmp = pdfEngine.renderPage(currentPage, renderW, renderH)
+                                        rightBmp = if (currentPage + 1 < book.totalPages) {
+                                            val nextSize = pdfEngine.getPageSize(currentPage + 1)
+                                            val nextAspect = if (nextSize.width > 0) {
+                                                nextSize.height / nextSize.width
+                                            } else aspect
+                                            pdfEngine.renderPage(
+                                                currentPage + 1, renderW,
+                                                (renderW * nextAspect).toInt().coerceIn(400, 3400)
+                                            )
+                                        } else null
+                                        pageImageRects = runCatching {
+                                            val rects = pdfEngine.extractImageRects(currentPage)
+                                            rects.map { r ->
+                                                android.graphics.RectF(
+                                                    r.left / pageSize.width,
+                                                    r.top / pageSize.height,
+                                                    r.right / pageSize.width,
+                                                    r.bottom / pageSize.height
+                                                )
+                                            }
+                                        }.getOrDefault(emptyList())
+                                        readerError = null
                                     }
                                     book.format in EbookParsers.COMIC_FORMATS -> {
                                         leftBmp = withContext(Dispatchers.IO) {
@@ -819,7 +1082,28 @@ class MainActivity : ComponentActivity() {
                                     }
                                     else -> { leftBmp = null; rightBmp = null }
                                 }
-                                dao.updateProgress(book.id, currentPage, null, mode.name)
+                                repository.updateProgress(book.id, currentPage, mode.name)
+                              }.onFailure {
+                                if (it is kotlinx.coroutines.CancellationException) throw it
+                                readerError = "打开失败：${it.message ?: "文件可能已被移动或删除"}"
+                              }
+                            }
+                            if (readerError != null) {
+                                androidx.compose.material3.AlertDialog(
+                                    onDismissRequest = { readerError = null },
+                                    title = { androidx.compose.material3.Text("无法打开这本书") },
+                                    text = { androidx.compose.material3.Text(readerError ?: "") },
+                                    confirmButton = {
+                                        androidx.compose.material3.TextButton(
+                                            onClick = { readerError = null; navController.popBackStack() }
+                                        ) { androidx.compose.material3.Text("返回书架") }
+                                    },
+                                    dismissButton = {
+                                        androidx.compose.material3.TextButton(
+                                            onClick = { readerError = null }
+                                        ) { androidx.compose.material3.Text("继续尝试") }
+                                    }
+                                )
                             }
 
                             ReaderScreen(
@@ -840,6 +1124,32 @@ class MainActivity : ComponentActivity() {
                                 leftBitmap = leftBmp,
                                 rightBitmap = rightBmp,
                                 onPageChange = { currentPage = it },
+                                turnSignal = turnSignal,
+                                turnForward = turnForward,
+                                initialLocatorId = book.locatorParagraphId,
+                                onLocatorChange = { paragraphId, page ->
+                                    readerViewModel.saveLocator(book.id, paragraphId, page)
+                                },
+                                pageImageRects = pageImageRects,
+                                onRequestHighRes = { scale ->
+                                    if (book.format == "PDF") {
+                                        scope.launch {
+                                            runCatching {
+                                                val pageSize = pdfEngine.getPageSize(currentPage)
+                                                val aspect = if (pageSize.width > 0) {
+                                                    pageSize.height / pageSize.width
+                                                } else 1.36f
+                                                val baseW = resources.displayMetrics.widthPixels
+                                                val renderW = (baseW * scale).toInt()
+                                                    .coerceIn(1600, 4200)
+                                                leftBmp = pdfEngine.renderPage(
+                                                    currentPage, renderW,
+                                                    (renderW * aspect).toInt().coerceIn(400, 5800)
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
                                 onModeChange = { mode = it },
                                 onBackgroundChange = { preset = it },
                                 onPageTurnModeChange = { pageTurnMode = it },
@@ -847,7 +1157,7 @@ class MainActivity : ComponentActivity() {
                                 onStylusToggle = { stylusEnabled = it },
                                 onConvertToEditablePdf = {
                                     if (isReflowOnly && !isConverting) {
-                                        scope.launch {
+                                        convertJob = scope.launch {
                                             isConverting = true
                                             convertProgressText = "正在重新解析全书..."
                                             runCatching {
@@ -866,41 +1176,108 @@ class MainActivity : ComponentActivity() {
                                             isConverting = false
                                         }
                                     } else if (!isConverting) {
-                                        scope.launch {
+                                        convertJob = scope.launch {
                                             isConverting = true
                                             val allParagraphs = mutableListOf<EditableParagraph>()
                                             // 一次完整解析整本书（0 .. totalPages - 1）
-                                            for (p in 0 until book.totalPages) {
+                                            // Foreground first: start at the page being
+                                            // read, then wrap around the book.
+                                            val pageOrder = (currentPage until book.totalPages) +
+                                                (0 until currentPage)
+                                            var failedPages = 0
+                                            for (p in pageOrder) {
+                                              try {
+                                                kotlinx.coroutines.ensureActive()
                                                 convertProgressText = "正在整书识别第 ${p + 1} / ${book.totalPages} 页..."
                                                 val chars = pdfEngine.extractChars(p)
                                                 val size = pdfEngine.getPageSize(p)
                                                 val nativeParas = layoutAnalyzer.extractStructuredParagraphs(p, chars, size)
-                                                if (nativeParas.isNotEmpty()) {
+                                                val nativeTextLength = nativeParas.sumOf { it.text.length }
+                                                if (nativeTextLength >= 120) {
                                                     allParagraphs += nativeParas
                                                 } else {
-                                                    val ocrBmp = pdfEngine.renderPage(p, 1240, 1754)
+                                                    // Mixed page: sparse embedded text
+                                                    // (scan plus a thin text layer).
+                                                    // OCR as well and keep whichever
+                                                    // route recovered more text.
+                                                    val pageSize = pdfEngine.getPageSize(p)
+                                                    val ocrW = 1400
+                                                    val ocrH = (ocrW * pageSize.height / pageSize.width)
+                                                        .toInt().coerceIn(600, 2400)
+                                                    val ocrBmp = pdfEngine.renderPage(p, ocrW, ocrH)
                                                     val lines = ocrEngine.recognizeLines(ocrBmp)
                                                         .filterNot { line ->
-                                                            val normY = (line.boundingBox.top / 1754f).coerceIn(0f, 1f)
+                                                            val normY = (line.boundingBox.top / ocrH.toFloat()).coerceIn(0f, 1f)
                                                             WatermarkAndHeaderFilter.isWatermarkOrBoilerplate(line.text, normY)
                                                         }
-                                                    allParagraphs += mergeOcrLinesToBookParagraphs(p, lines, layoutAnalyzer)
+                                                    val ocrParas = mergeOcrLinesToBookParagraphs(p, lines, layoutAnalyzer)
+                                                    if (ocrParas.sumOf { it.text.length } > nativeTextLength) {
+                                                        allParagraphs += ocrParas
+                                                    } else {
+                                                        allParagraphs += nativeParas
+                                                    }
                                                 }
+                                                // Keep embedded PDF images in reflow.
+                                                val pageImages = runCatching { pdfEngine.extractImages(p) }
+                                                    .getOrDefault(emptyList())
+                                                if (pageImages.isNotEmpty()) {
+                                                    val dir = File(filesDir, "book_images/${book.id}")
+                                                        .apply { mkdirs() }
+                                                    pageImages.forEachIndexed { index, data ->
+                                                        val name = "pdf_p${p}_$index.jpg"
+                                                        File(dir, name).writeBytes(data)
+                                                        allParagraphs += EditableParagraph(
+                                                            id = "pdfimg_${p}_$index",
+                                                            pageIndex = p,
+                                                            columnIndex = 0,
+                                                            anchorY = 1f,
+                                                            text = "[[IMG:$name]]"
+                                                        )
+                                                    }
+                                                }
+                                              } catch (e: kotlinx.coroutines.CancellationException) {
+                                                throw e
+                                              } catch (e: Exception) {
+                                                failedPages++
+                                              }
                                             }
-                                            val cleaned = SmartTypesetter.cleanParagraphs(WatermarkAndHeaderFilter.removeRepeatedHeadersFooters(allParagraphs))
+                                            if (failedPages > 0) {
+                                                Toast.makeText(
+                                                    this@MainActivity,
+                                                    "$failedPages 页识别失败，已跳过",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                            val cleaned = withContext(Dispatchers.IO) {
+                                                SmartTypesetter.cleanParagraphs(
+                                                    WatermarkAndHeaderFilter
+                                                        .removeRepeatedHeadersFooters(allParagraphs),
+                                                    fromPdf = true
+                                                )
+                                            }
                                             if (cleaned.isEmpty()) {
                                                 Toast.makeText(this@MainActivity, "未检测到可识别文本", Toast.LENGTH_SHORT).show()
                                             } else {
                                                 convertProgressText = "正在重建整本可编辑 PDF..."
                                                 val res = editablePdfBuilder.buildEditablePdf(book.id, cleaned)
                                                 dao.updateEditablePdfPath(book.id, res.editablePdfPath)
-                                                dao.saveReflowCacheBatch(encodeCachedParagraphs(book.id, res.paragraphs))
+                                                val encoded = withContext(Dispatchers.IO) {
+                                                    encodeCachedParagraphs(book.id, res.paragraphs)
+                                                }
+                                                dao.saveReflowCacheBatch(encoded)
                                                 editableParagraphs = res.paragraphs
                                                 Toast.makeText(this@MainActivity, "全书 ${book.totalPages} 页已完成重排，可在底部切换到可编辑重排", Toast.LENGTH_LONG).show()
                                             }
                                             isConverting = false
                                         }
                                     }
+                                },
+                                onCancelConvert = {
+                                    convertJob?.cancel()
+                                    convertJob = null
+                                    isConverting = false
+                                    convertProgressText = ""
+                                    Toast.makeText(this@MainActivity, "已取消整书识别", Toast.LENGTH_SHORT).show()
                                 },
                                 onAddBookmark = {
                                     scope.launch {
@@ -919,11 +1296,19 @@ class MainActivity : ComponentActivity() {
                                             )?.use { cursor ->
                                                 if (cursor.moveToFirst()) cursor.getString(0) else null
                                             } ?: "自定义字体"
-                                            val target = File(filesDir, "custom_font")
+                                            val fontsDir = File(filesDir, "custom_fonts")
+                                                .apply { mkdirs() }
+                                            val target = File(
+                                                fontsDir,
+                                                sanitizeFileName(displayName)
+                                            )
                                             contentResolver.openInputStream(uri)?.use { input ->
                                                 target.outputStream().use { output -> input.copyTo(output) }
                                             } ?: error("无法读取字体文件")
-                                            fontPrefs.edit().putString("custom_font_name", displayName).apply()
+                                            fontPrefs.edit()
+                                                .putString("custom_font_name", displayName)
+                                                .putString("custom_font_path", target.absolutePath)
+                                                .apply()
                                             customFontPath = target.absolutePath
                                             customFontName = displayName
                                             typography = typography.copy(fontFamily = ReaderFontFamily.CUSTOM)
@@ -958,7 +1343,9 @@ class MainActivity : ComponentActivity() {
                                 pageStrokes = localStrokes,
                                 onStrokesChange = { strokes ->
                                     localStrokes = strokes
-                                    scope.launch {
+                                    strokeSaveJob?.cancel()
+                                    strokeSaveJob = scope.launch {
+                                        kotlinx.coroutines.delay(600)
                                         dao.saveAnnotation(
                                             AnnotationEntity(book.id, currentPage, encodeStrokes(strokes))
                                         )
@@ -996,21 +1383,28 @@ class MainActivity : ComponentActivity() {
                                             }
                                             val bytes = withContext(Dispatchers.IO) {
                                                 if (format == "EPUB") {
-                                                    BookExporters.exportEpub(book.title, editableParagraphs)
+                                                    BookExporters.exportEpub(
+                                                        book.title, editableParagraphs,
+                                                        File(filesDir, "book_images/${book.id}")
+                                                            .listFiles()?.associate { it.name to it.readBytes() }
+                                                            ?: emptyMap()
+                                                    )
                                                 } else {
                                                     BookExporters.exportTxt(book.title, editableParagraphs)
                                                 }
                                             }
-                                            val dir = android.os.Environment
-                                                .getExternalStoragePublicDirectory(
-                                                    android.os.Environment.DIRECTORY_DOWNLOADS
-                                                )
                                             val ext = if (format == "EPUB") "epub" else "txt"
-                                            val file = File(dir, "${book.title}.$ext")
-                                            withContext(Dispatchers.IO) { file.writeBytes(bytes) }
+                                            val mime = if (format == "EPUB") {
+                                                "application/epub+zip"
+                                            } else "text/plain"
+                                            val fileName = sanitizeFileName(book.title) + "." + ext
+                                            val ok = withContext(Dispatchers.IO) {
+                                                writeToDownloads(fileName, mime, bytes)
+                                            }
+                                            require(ok) { "写入下载目录失败" }
                                             Toast.makeText(
                                                 this@MainActivity,
-                                                "已导出到下载文件夹：${file.name}",
+                                                "已导出到下载文件夹：$fileName",
                                                 Toast.LENGTH_LONG
                                             ).show()
                                         }.onFailure {
@@ -1085,20 +1479,46 @@ private fun mergeOcrLinesToBookParagraphs(
     return result
 }
 
-private fun encodeCachedParagraphs(bookId: String, paragraphs: List<EditableParagraph>): List<ReflowCacheEntity> =
-    paragraphs.groupBy { it.pageIndex }.map { (pageIdx, list) ->
-        val arr = JSONArray()
-        list.forEach { p ->
-            arr.put(JSONObject().apply {
-                put("id", p.id); put("col", p.columnIndex); put("y", p.anchorY.toDouble())
-                put("text", p.text); put("h", p.headingLevel)
-            })
+private fun encodeCachedParagraphs(
+    bookId: String,
+    paragraphs: List<EditableParagraph>
+): List<ReflowCacheEntity> {
+    // Chunk rows to ~180KB so a chapter-less book never exceeds the
+    // Android CursorWindow limit when read back.
+    val result = mutableListOf<ReflowCacheEntity>()
+    for ((pageIdx, list) in paragraphs.groupBy { it.pageIndex }) {
+        var chunkIndex = 0
+        var arr = JSONArray()
+        var approxSize = 2
+        fun flush() {
+            if (arr.length() == 0) return
+            result.add(
+                ReflowCacheEntity(
+                    bookId = bookId, pageIndex = pageIdx, chunkIndex = chunkIndex++,
+                    mode = "EDITABLE_V2", blocksJson = arr.toString(), confidence = 1f
+                )
+            )
+            arr = JSONArray()
+            approxSize = 2
         }
-        ReflowCacheEntity(bookId = bookId, pageIndex = pageIdx, mode = "EDITABLE_V2", blocksJson = arr.toString(), confidence = 1f)
+        for (para in list) {
+            val obj = JSONObject().apply {
+                put("id", para.id); put("col", para.columnIndex)
+                put("y", para.anchorY.toDouble())
+                put("text", para.text); put("h", para.headingLevel)
+            }
+            val objSize = obj.toString().length + 1
+            if (approxSize + objSize > 180_000 && arr.length() > 0) flush()
+            arr.put(obj)
+            approxSize += objSize
+        }
+        flush()
     }
+    return result
+}
 
 private fun decodeCachedParagraphs(caches: List<ReflowCacheEntity>): List<EditableParagraph> =
-    caches.flatMap { c ->
+    caches.sortedWith(compareBy({ it.pageIndex }, { it.chunkIndex })).flatMap { c ->
         val arr = JSONArray(c.blocksJson)
         (0 until arr.length()).map { idx ->
             val obj = arr.getJSONObject(idx)
