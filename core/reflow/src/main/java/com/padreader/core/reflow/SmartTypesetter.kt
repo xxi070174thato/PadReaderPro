@@ -25,7 +25,10 @@ object SmartTypesetter {
 
     fun cleanParagraphs(paragraphs: List<EditableParagraph>): List<EditableParagraph> {
         val cleaned = paragraphs
-            .map { it.copy(text = cleanText(it.text, it.headingLevel > 0)) }
+            .map {
+                if (it.text.trim().startsWith("[[IMG:")) it
+                else it.copy(text = cleanText(it.text, it.headingLevel > 0))
+            }
             .filter { it.text.isNotBlank() && !pageNumberRegex.matches(it.text.trim()) }
 
         val result = mutableListOf<EditableParagraph>()
@@ -50,6 +53,7 @@ object SmartTypesetter {
      * languages, so only merge when both sides are the same script.
      */
     private fun shouldMergeAcrossBreak(prev: EditableParagraph, next: EditableParagraph): Boolean {
+        if (prev.text.trim().startsWith("[[IMG:") || next.text.trim().startsWith("[[IMG:")) return false
         if (prev.headingLevel > 0 || next.headingLevel > 0) return false
         if (next.pageIndex - prev.pageIndex !in 0..1) return false
         if (isChineseDominant(prev.text) != isChineseDominant(next.text)) return false

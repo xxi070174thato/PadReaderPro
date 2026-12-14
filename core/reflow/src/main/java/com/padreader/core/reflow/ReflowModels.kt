@@ -2,7 +2,8 @@ package com.padreader.core.reflow
 
 enum class ReadingMode(val label: String) {
     ORIGINAL("原版"),
-    EDITABLE_REFLOW("可编辑重排")
+    EDITABLE_REFLOW("可编辑重排"),
+    COMPARE("对照")
 }
 
 enum class ReaderFontFamily(val label: String) {
@@ -11,6 +12,8 @@ enum class ReaderFontFamily(val label: String) {
     SYSTEM_SANS("系统黑体"),
     SERIF("衬线宋体"),
     MONOSPACE("等宽字体"),
+    LXGW_WENKAI("霞鹜文楷"),
+    NOTO_SERIF_SC("思源宋体"),
     CUSTOM("自定义字体")
 }
 

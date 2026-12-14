@@ -26,6 +26,27 @@ interface ReaderDao {
     @Query("UPDATE books SET isFavorite = :favorite WHERE id = :bookId")
     suspend fun updateFavorite(bookId: String, favorite: Boolean)
 
+    @Query("UPDATE books SET title = :title WHERE id = :bookId")
+    suspend fun updateTitle(bookId: String, title: String)
+
+    @Query("UPDATE books SET collection = :collection WHERE id = :bookId")
+    suspend fun updateCollection(bookId: String, collection: String)
+
+    @Query("DELETE FROM books WHERE id = :bookId")
+    suspend fun deleteBook(bookId: String)
+
+    @Query("DELETE FROM reflow_cache WHERE bookId = :bookId")
+    suspend fun deleteReflowCache(bookId: String)
+
+    @Query("DELETE FROM bookmarks WHERE bookId = :bookId")
+    suspend fun deleteBookmarksOf(bookId: String)
+
+    @Query("DELETE FROM highlights WHERE bookId = :bookId")
+    suspend fun deleteHighlightsOf(bookId: String)
+
+    @Query("DELETE FROM annotations WHERE bookId = :bookId")
+    suspend fun deleteAnnotationsOf(bookId: String)
+
     @Query("SELECT * FROM bookmarks WHERE bookId = :bookId ORDER BY pageIndex ASC")
     fun observeBookmarks(bookId: String): Flow<List<BookmarkEntity>>
 
@@ -40,4 +61,44 @@ interface ReaderDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveReflowCacheBatch(caches: List<ReflowCacheEntity>)
+
+    @Query("SELECT * FROM highlights WHERE bookId = :bookId ORDER BY pageIndex ASC, createdAt ASC")
+    fun observeHighlights(bookId: String): Flow<List<HighlightEntity>>
+
+    @Insert
+    suspend fun insertHighlight(highlight: HighlightEntity)
+
+    @Query("DELETE FROM highlights WHERE id = :id")
+    suspend fun deleteHighlight(id: Long)
+
+    @Query("UPDATE highlights SET note = :note WHERE id = :id")
+    suspend fun updateHighlightNote(id: Long, note: String)
+
+    @Query("SELECT * FROM annotations WHERE bookId = :bookId AND pageIndex = :pageIndex")
+    fun observeAnnotation(bookId: String, pageIndex: Int): Flow<AnnotationEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveAnnotation(annotation: AnnotationEntity)
+
+    @Query("SELECT * FROM vocab ORDER BY createdAt DESC")
+    fun observeVocab(): Flow<List<VocabEntity>>
+
+    @Insert
+    suspend fun insertVocab(vocab: VocabEntity)
+
+    @Query("DELETE FROM vocab WHERE id = :id")
+    suspend fun deleteVocab(id: Long)
+
+    @Query("SELECT * FROM reading_stats ORDER BY date DESC")
+    fun observeStats(): Flow<List<ReadingStatEntity>>
+
+    @Query("INSERT INTO reading_stats(date, bookId, seconds) VALUES(:date, :bookId, :seconds) " +
+        "ON CONFLICT(date, bookId) DO UPDATE SET seconds = seconds + :seconds")
+    suspend fun addReadingSeconds(date: String, bookId: String, seconds: Long)
+
+    @Query("SELECT * FROM highlights ORDER BY createdAt ASC")
+    suspend fun allHighlights(): List<HighlightEntity>
+
+    @Query("SELECT * FROM vocab ORDER BY createdAt ASC")
+    suspend fun allVocab(): List<VocabEntity>
 }

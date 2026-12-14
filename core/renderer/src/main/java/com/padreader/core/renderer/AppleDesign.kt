@@ -38,27 +38,27 @@ data class ApplePalette(
 
 fun applePalette(dark: Boolean): ApplePalette = if (!dark) {
     ApplePalette(
-        tint = Color(0xFF007AFF),
-        label = Color(0xFF000000),
-        secondaryLabel = Color(0x993C3C43),
-        tertiaryLabel = Color(0x4D3C3C43),
-        groupedBackground = Color(0xFFF2F2F7),
+        tint = Color(0xFF1A1A1A),
+        label = Color(0xFF1A1A1A),
+        secondaryLabel = Color(0xFF8A8A8A),
+        tertiaryLabel = Color(0xFFBDBDBD),
+        groupedBackground = Color(0xFFFAFAF8),
         card = Color(0xFFFFFFFF),
-        separator = Color(0x493C3C43),
-        fill = Color(0x1F787880),
-        chrome = Color(0xE6FFFFFF)
+        separator = Color(0xFFEEEEEE),
+        fill = Color(0xFFF3F3F1),
+        chrome = Color(0xF2FFFFFF)
     )
 } else {
     ApplePalette(
-        tint = Color(0xFF0A84FF),
-        label = Color(0xFFFFFFFF),
-        secondaryLabel = Color(0x99EBEBF5),
-        tertiaryLabel = Color(0x4DEBEBF5),
-        groupedBackground = Color(0xFF000000),
-        card = Color(0xFF1C1C1E),
-        separator = Color(0x99545458),
-        fill = Color(0x3D787880),
-        chrome = Color(0xE61C1C1E)
+        tint = Color(0xFFFFFFFF),
+        label = Color(0xFFF5F5F5),
+        secondaryLabel = Color(0xFF9A9A9A),
+        tertiaryLabel = Color(0xFF6E6E6E),
+        groupedBackground = Color(0xFF111111),
+        card = Color(0xFF1A1A1A),
+        separator = Color(0xFF2A2A2A),
+        fill = Color(0xFF222222),
+        chrome = Color(0xF21A1A1A)
     )
 }
 
@@ -66,7 +66,7 @@ fun applePalette(dark: Boolean): ApplePalette = if (!dark) {
 object AppleType {
     val largeTitle = TextStyle(
         fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold,
-        fontSize = 34.sp, lineHeight = 41.sp, letterSpacing = (-0.4).sp
+        fontSize = 30.sp, lineHeight = 36.sp, letterSpacing = (-0.4).sp
     )
     val title1 = TextStyle(
         fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold,
@@ -112,13 +112,13 @@ object AppleType {
 
 object AppleLayout {
     /** Tablet screen margin. HIG: content is inset, never edge-to-edge text. */
-    val screenMargin = 24.dp
+    val screenMargin = 32.dp
     val sectionSpacing = 28.dp
-    val cardRadius = RoundedCornerShape(16.dp)
+    val cardRadius = RoundedCornerShape(12.dp)
     val sheetRadius = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
-    val chromeRadius = RoundedCornerShape(20.dp)
+    val chromeRadius = RoundedCornerShape(16.dp)
     val controlRadius = RoundedCornerShape(10.dp)
-    val coverRadius = RoundedCornerShape(8.dp)
+    val coverRadius = RoundedCornerShape(6.dp)
     /** HIG minimum touch target. */
     val minTouchTarget = 44.dp
     /** Comfortable reading measure on a 12.4" tablet. */

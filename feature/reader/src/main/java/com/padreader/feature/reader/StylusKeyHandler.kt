@@ -22,7 +22,7 @@ class StylusPageController(
         val cfg = configProvider()
         if (!cfg.enabled) return false
         return when (event.keyCode) {
-            cfg.primaryNextKeyCode, KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY, KeyEvent.KEYCODE_PAGE_DOWN -> {
+            cfg.primaryNextKeyCode, KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY, KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_STYLUS_BUTTON_TERTIARY -> {
                 triggerWithDebounce(onNextPage); true
             }
             cfg.secondaryPrevKeyCode, KeyEvent.KEYCODE_STYLUS_BUTTON_SECONDARY, KeyEvent.KEYCODE_PAGE_UP -> {

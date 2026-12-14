@@ -15,7 +15,9 @@ data class BookEntity(
     val reflowBlockId: String? = null,
     val readingMode: String = "ORIGINAL",
     val lastReadAt: Long = System.currentTimeMillis(),
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+    val format: String = "PDF",
+    val collection: String = ""
 )
 
 @Entity(tableName = "bookmarks")
@@ -36,4 +38,41 @@ data class ReflowCacheEntity(
     val blocksJson: String,
     val confidence: Float,
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "highlights")
+data class HighlightEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val bookId: String,
+    val pageIndex: Int,
+    val selectedText: String,
+    val colorArgb: Long,
+    val note: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "annotations", primaryKeys = ["bookId", "pageIndex"])
+data class AnnotationEntity(
+    val bookId: String,
+    val pageIndex: Int,
+    val strokesJson: String,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "vocab")
+data class VocabEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val word: String,
+    val phonetic: String = "",
+    val definition: String = "",
+    val translation: String = "",
+    val bookTitle: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "reading_stats", primaryKeys = ["date", "bookId"])
+data class ReadingStatEntity(
+    val date: String,
+    val bookId: String,
+    val seconds: Long = 0
 )

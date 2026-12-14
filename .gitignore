@@ -10,3 +10,5 @@ local.properties
 *.aab
 # MiSans font files are downloaded at build time, not redistributed here.
 feature/reader/src/main/res/font/misans_*.ttf
+feature/reader/src/main/res/font/lxgw_wenkai.ttf
+feature/reader/src/main/res/font/noto_serif_sc.otf

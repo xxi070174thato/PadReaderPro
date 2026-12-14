@@ -13,6 +13,7 @@ pdfbox = "2.0.27.0"
 mlkitChinese = "16.0.1"
 serialization = "1.7.3"
 junit = "4.13.2"
+junrar = "7.5.5"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -37,6 +38,7 @@ room-compiler = { group = "androidx.room", name = "room-compiler", version.ref =
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfbox" }
 mlkit-text-chinese = { group = "com.google.mlkit", name = "text-recognition-chinese", version.ref = "mlkitChinese" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+junrar = { group = "com.github.junrar", name = "junrar", version.ref = "junrar" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

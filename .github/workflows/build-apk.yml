@@ -31,6 +31,8 @@ jobs:
             unzip -o -j /tmp/MiSans.zip "MiSans/ttf/MiSans-$w.ttf"
             mv "MiSans-$w.ttf" "misans_$(echo $w | tr '[:upper:]' '[:lower:]').ttf"
           done
+          curl -L -o lxgw_wenkai.ttf https://github.com/lxgw/LxgwWenKai/releases/download/v1.501/LXGWWenKai-Regular.ttf
+          curl -L -o noto_serif_sc.otf https://github.com/notofonts/noto-cjk/raw/main/Serif/OTF/SimplifiedChinese/NotoSerifCJKsc-Regular.otf
           ls -lh
 
       - name: Build Debug APK

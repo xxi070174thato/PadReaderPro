@@ -21,11 +21,13 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -39,8 +41,15 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FormatSize
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -70,7 +79,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.TextStyle
@@ -83,6 +94,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.padreader.core.database.BookmarkEntity
+import com.padreader.core.database.HighlightEntity
+import com.padreader.core.database.VocabEntity
 import com.padreader.core.reflow.*
 import com.padreader.core.renderer.*
 import kotlinx.coroutines.launch
@@ -131,15 +144,67 @@ fun ReaderScreen(
     onAddBookmark: () -> Unit,
     onDeleteBookmark: (BookmarkEntity) -> Unit,
     onImportFont: (Uri) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    isReflowOnly: Boolean = false,
+    highlights: List<HighlightEntity> = emptyList(),
+    onAddHighlight: (String, Long, String) -> Unit = { _, _, _ -> },
+    onDeleteHighlight: (HighlightEntity) -> Unit = {},
+    onUpdateHighlightNote: (HighlightEntity, String) -> Unit = { _, _ -> },
+    pageStrokes: List<InkStroke> = emptyList(),
+    onStrokesChange: (List<InkStroke>) -> Unit = {},
+    vocab: List<VocabEntity> = emptyList(),
+    onLookupWord: (String, (String) -> Unit) -> Unit = { _, cb -> cb("") },
+    onAddVocab: (String, String) -> Unit = { _, _ -> },
+    onDeleteVocab: (VocabEntity) -> Unit = {},
+    onExportBook: (String) -> Unit = {},
+    keepScreenOn: Boolean = false,
+    onKeepScreenOnChange: (Boolean) -> Unit = {},
+    volumeKeysTurnPage: Boolean = false,
+    onVolumeKeysChange: (Boolean) -> Unit = {},
+    imageBaseDir: String? = null,
+    isInPip: Boolean = false,
+    onEnterPip: () -> Unit = {}
 ) {
-    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     var dualPageOverride by remember { mutableStateOf<Boolean?>(null) }
-    val isDualPage = dualPageOverride ?: isLandscape
+    // Freeform / floating windows: only spread or compare when the window
+    // is wide enough; narrow windows fall back to a single clean page.
+    val windowWidthDp = configuration.screenWidthDp
+    val isDualPage = (dualPageOverride ?: isLandscape) && windowWidthDp >= 900 && !isInPip
+    val effectiveMode = if (readingMode == ReadingMode.COMPARE && windowWidthDp < 900) {
+        ReadingMode.EDITABLE_REFLOW
+    } else readingMode
     var showChrome by remember { mutableStateOf(true) }
     var showAaSheet by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
     var showSearchSheet by remember { mutableStateOf(false) }
+    var showNotesSheet by remember { mutableStateOf(false) }
+    var inkMode by remember { mutableStateOf(false) }
+    var eraserMode by remember { mutableStateOf(false) }
+    var inkColor by remember { mutableLongStateOf(InkColors.first()) }
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var pendingNoteText by remember { mutableStateOf<String?>(null) }
+    var noteInput by remember { mutableStateOf("") }
+    var noteColor by remember { mutableLongStateOf(HighlightColors.first()) }
+    var lookupWord by remember { mutableStateOf<String?>(null) }
+    var lookupResult by remember { mutableStateOf("") }
+    var showVocabSheet by remember { mutableStateOf(false) }
+    var autoTurnSeconds by remember { mutableIntStateOf(0) }
+    var showClockBattery by remember { mutableStateOf(false) }
+    val selectionToolbar = remember { ReaderSelectionToolbar() }
+    val clipboard = LocalClipboardManager.current
+    val readerContext = LocalContext.current
+    val ttsController = remember { TtsController(readerContext) }
+    DisposableEffect(Unit) { onDispose { ttsController.shutdown() } }
+    LaunchedEffect(keepScreenOn) {
+        val window = activity?.window
+        if (keepScreenOn) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
     val haptics = LocalHapticFeedback.current
     val activity = LocalContext.current as? Activity
 
@@ -168,6 +233,12 @@ fun ReaderScreen(
             Font(R.font.inter_bold, FontWeight.Bold)
         )
     }
+    val wenKaiFamily = remember {
+        FontFamily(Font(R.font.lxgw_wenkai, FontWeight.Normal))
+    }
+    val notoSerifFamily = remember {
+        FontFamily(Font(R.font.noto_serif_sc, FontWeight.Normal))
+    }
     val customFamily = remember(customFontPath) {
         customFontPath?.let { path ->
             runCatching { FontFamily(Font(File(path))) }.getOrNull()
@@ -179,6 +250,8 @@ fun ReaderScreen(
         ReaderFontFamily.SYSTEM_SANS -> FontFamily.SansSerif
         ReaderFontFamily.SERIF -> FontFamily.Serif
         ReaderFontFamily.MONOSPACE -> FontFamily.Monospace
+        ReaderFontFamily.LXGW_WENKAI -> wenKaiFamily
+        ReaderFontFamily.NOTO_SERIF_SC -> notoSerifFamily
         ReaderFontFamily.CUSTOM -> customFamily ?: miSansFamily
     }
     val readingFont = fontFamilyOf(typography.fontFamily)
@@ -210,7 +283,7 @@ fun ReaderScreen(
     var subPageCount by remember { mutableIntStateOf(1) }
     var pageSources by remember { mutableStateOf<List<Int>>(emptyList()) }
     val density = LocalDensity.current
-    val pagedReflow = readingMode == ReadingMode.EDITABLE_REFLOW && !typography.continuousScroll
+    val pagedReflow = effectiveMode != ReadingMode.ORIGINAL && !typography.continuousScroll
     LaunchedEffect(subPage, pageSources, pagedReflow) {
         if (pagedReflow) {
             pageSources.getOrNull(subPage)?.let { source ->
@@ -229,6 +302,8 @@ fun ReaderScreen(
             return
         }
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        }
         if (pageTurnMode == PageTurnMode.CURL_3D) {
             scope.launch {
                 curlIsForward = forward
@@ -325,10 +400,15 @@ fun ReaderScreen(
             if (!pagedReflow || editableParagraphs.isEmpty()) {
                 Pagination(emptyList(), emptyList())
             } else {
-                val columnWidthDp = if (isDualPage) {
-                    (maxWidth - 28.dp * 2 - 24.dp) / 2
-                } else {
-                    minOf(maxWidth, AppleLayout.readableMaxWidth)
+                val readableWidth = when {
+                    maxWidth > 1100.dp -> 820.dp
+                    maxWidth > 900.dp -> 760.dp
+                    else -> AppleLayout.readableMaxWidth
+                }
+                val columnWidthDp = when {
+                    effectiveMode == ReadingMode.COMPARE -> (maxWidth - 28.dp * 2 - 24.dp) / 2
+                    isDualPage -> (maxWidth - 28.dp * 2 - 24.dp) / 2
+                    else -> minOf(maxWidth, readableWidth)
                 }
                 val textWidthDp = (columnWidthDp.value - typography.horizontalMarginDp * 2)
                     .coerceAtLeast(1f)
@@ -365,8 +445,18 @@ fun ReaderScreen(
             }
         }
         val safeSubPage = subPage.coerceIn(0, (subPageCount - 1).coerceAtLeast(0))
+        val chapterHeadings = remember(editableParagraphs) {
+            editableParagraphs.filter { it.headingLevel > 0 }
+        }
+        fun chapterTitleFor(blocks: List<DisplayBlock>): String {
+            val page = blocks.firstOrNull()?.pageIndex ?: currentPage
+            return chapterHeadings.lastOrNull { it.pageIndex <= page }?.text?.trim()
+                ?: bookTitle
+        }
 
-        when (readingMode) {
+        CompositionLocalProvider(LocalTextToolbar provides selectionToolbar) {
+        SelectionContainer {
+        when (effectiveMode) {
             ReadingMode.ORIGINAL -> {
                 val effectiveTextColor = if (typography.textColorArgb != 0L) {
                     Color(typography.textColorArgb)
@@ -399,6 +489,66 @@ fun ReaderScreen(
                         }
                     } else {
                         leftBitmap?.let { Image(it.asImageBitmap(), null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+                    }
+                }
+            }
+            ReadingMode.COMPARE -> {
+                // Large-screen split: original page left, reflowed text right,
+                // synced to the same source page.
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 28.dp, vertical = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        leftBitmap?.let {
+                            Image(
+                                it.asImageBitmap(), null,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier.fillMaxHeight().width(0.5.dp)
+                            .padding(vertical = 24.dp)
+                            .background(backgroundPreset.textColor.copy(alpha = 0.12f))
+                    )
+                    if (editableParagraphs.isEmpty()) {
+                        Box(
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("尚未生成可编辑重排", style = AppleType.title3, color = backgroundPreset.textColor)
+                                Spacer(Modifier.height(16.dp))
+                                PrimaryPillButton(
+                                    label = if (isConverting) convertProgressText else "整书识别并重排",
+                                    palette = palette,
+                                    enabled = !isConverting,
+                                    onClick = onConvertToEditablePdf
+                                )
+                            }
+                        }
+                    } else {
+                        ReflowPageColumn(
+                            pageIndex = safeSubPage,
+                            blocks = pagination.leftPages.getOrElse(safeSubPage) { emptyList() },
+                            typography = typography,
+                            fontFamily = readingFont,
+                            backgroundPreset = backgroundPreset,
+                            scrollable = false,
+                            highlights = highlights,
+                            headerText = chapterTitleFor(
+                                pagination.leftPages.getOrElse(safeSubPage) { emptyList() }
+                            ),
+                            imageBaseDir = imageBaseDir,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
                     }
                 }
             }
@@ -441,6 +591,9 @@ fun ReaderScreen(
                             fontFamily = readingFont,
                             backgroundPreset = backgroundPreset,
                             scrollable = false,
+                            highlights = highlights,
+                            headerText = chapterTitleFor(pagination.leftPages.getOrElse(safeSubPage) { emptyList() }),
+                            imageBaseDir = imageBaseDir,
                             modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                         Box(
@@ -457,6 +610,9 @@ fun ReaderScreen(
                             fontFamily = readingFont,
                             backgroundPreset = backgroundPreset,
                             scrollable = false,
+                            highlights = highlights,
+                            headerText = chapterTitleFor(pagination.leftPages.getOrElse(safeSubPage) { emptyList() }),
+                            imageBaseDir = imageBaseDir,
                             modifier = Modifier.weight(1f).fillMaxHeight()
                         )
                     }
@@ -475,7 +631,10 @@ fun ReaderScreen(
                             fontFamily = readingFont,
                             backgroundPreset = backgroundPreset,
                             scrollable = true,
-                            modifier = Modifier.widthIn(max = AppleLayout.readableMaxWidth).fillMaxSize()
+                            highlights = highlights,
+                            headerText = chapterTitleFor(pagination.leftPages.getOrElse(safeSubPage) { emptyList() }),
+                            imageBaseDir = imageBaseDir,
+                            modifier = Modifier.widthIn(max = 820.dp).fillMaxSize()
                         )
                     }
                 } else {
@@ -490,7 +649,10 @@ fun ReaderScreen(
                             fontFamily = readingFont,
                             backgroundPreset = backgroundPreset,
                             scrollable = false,
-                            modifier = Modifier.widthIn(max = AppleLayout.readableMaxWidth).fillMaxSize()
+                            highlights = highlights,
+                            headerText = chapterTitleFor(pagination.leftPages.getOrElse(safeSubPage) { emptyList() }),
+                            imageBaseDir = imageBaseDir,
+                            modifier = Modifier.widthIn(max = 820.dp).fillMaxSize()
                         )
                     }
                 }
@@ -505,11 +667,53 @@ fun ReaderScreen(
             )
         }
 
+        if (readingMode == ReadingMode.ORIGINAL && (inkMode || pageStrokes.isNotEmpty())) {
+            InkOverlay(
+                strokes = pageStrokes,
+                enabled = inkMode,
+                eraserMode = eraserMode,
+                inkColorArgb = inkColor,
+                inkWidthDp = 2.2f,
+                onStrokesChange = onStrokesChange,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        if (showClockBattery) {
+            ClockBatteryOverlay(
+                palette = palette,
+                modifier = Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 16.dp)
+            )
+        }
+        if (selectionToolbar.visible) {
+            SelectionActionBar(
+                palette = palette,
+                onHighlight = { color ->
+                    selectionToolbar.requestCopy()
+                    val text = clipboard.getText()?.text?.trim().orEmpty()
+                    if (text.isNotEmpty()) onAddHighlight(text, color, "")
+                },
+                onNote = {
+                    selectionToolbar.requestCopy()
+                    val text = clipboard.getText()?.text?.trim().orEmpty()
+                    if (text.isNotEmpty()) { pendingNoteText = text; noteInput = "" }
+                },
+                onLookup = {
+                    selectionToolbar.requestCopy()
+                    val text = clipboard.getText()?.text?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        lookupWord = text.take(60)
+                        lookupResult = "查询中..."
+                        onLookupWord(text) { lookupResult = it }
+                    }
+                },
+                onCopy = { selectionToolbar.requestCopy() },
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 84.dp)
+            )
+        }
         if (isConverting) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .shadow(12.dp, AppleLayout.cardRadius, clip = false)
                     .clip(AppleLayout.cardRadius)
                     .background(palette.chrome)
                     .border(0.5.dp, palette.separator, AppleLayout.cardRadius)
@@ -524,7 +728,7 @@ fun ReaderScreen(
 
         // Floating top chrome: back, title, contents, search, Aa, bookmark.
         AnimatedVisibility(
-            visible = showChrome,
+            visible = showChrome && !isInPip,
             modifier = Modifier.align(Alignment.TopCenter),
             enter = fadeIn(AppleMotion.chrome) + slideInVertically(AppleMotion.chromeOffset) { -it / 2 },
             exit = fadeOut(AppleMotion.chrome) + slideOutVertically(AppleMotion.chromeOffset) { -it / 2 }
@@ -535,7 +739,6 @@ fun ReaderScreen(
                     .padding(horizontal = 16.dp, vertical = 10.dp)
                     .widthIn(max = 820.dp)
                     .fillMaxWidth()
-                    .shadow(8.dp, AppleLayout.chromeRadius, clip = false)
                     .clip(AppleLayout.chromeRadius)
                     .background(palette.chrome)
                     .border(0.5.dp, palette.separator, AppleLayout.chromeRadius)
@@ -553,15 +756,14 @@ fun ReaderScreen(
                     modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
                 )
                 ChromeIconButton(Icons.AutoMirrored.Filled.List, "目录与书签", palette) { showTocSheet = true }
-                ChromeIconButton(Icons.Default.Search, "书内搜索", palette) { showSearchSheet = true }
                 ChromeIconButton(Icons.Default.FormatSize, "排版与阅读设置", palette) { showAaSheet = true }
-                ChromeIconButton(Icons.Default.BookmarkAdd, "添加书签", palette, onAddBookmark)
+                ChromeIconButton(Icons.Default.MoreVert, "更多", palette) { showMoreMenu = true }
             }
         }
 
         // Floating bottom chrome: scrubber, progress, segmented reading mode.
         AnimatedVisibility(
-            visible = showChrome,
+            visible = showChrome && !isInPip,
             modifier = Modifier.align(Alignment.BottomCenter),
             enter = fadeIn(AppleMotion.chrome) + slideInVertically(AppleMotion.chromeOffset) { it / 2 },
             exit = fadeOut(AppleMotion.chrome) + slideOutVertically(AppleMotion.chromeOffset) { it / 2 }
@@ -578,7 +780,6 @@ fun ReaderScreen(
                     .padding(horizontal = 16.dp, vertical = 10.dp)
                     .widthIn(max = 820.dp)
                     .fillMaxWidth()
-                    .shadow(8.dp, AppleLayout.chromeRadius, clip = false)
                     .clip(AppleLayout.chromeRadius)
                     .background(palette.chrome)
                     .border(0.5.dp, palette.separator, AppleLayout.chromeRadius)
@@ -623,7 +824,7 @@ fun ReaderScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    AppleSegmentedControl(
+                    if (!isReflowOnly) AppleSegmentedControl(
                         options = ReadingMode.entries.map { it.label },
                         selectedIndex = ReadingMode.entries.indexOf(readingMode),
                         palette = palette,
@@ -631,7 +832,7 @@ fun ReaderScreen(
                         onSelect = { onModeChange(ReadingMode.entries[it]) }
                     )
                     SecondaryPillButton(
-                        label = "全书重排",
+                        label = if (isReflowOnly) "重新解析" else "全书重排",
                         icon = Icons.Default.Edit,
                         palette = palette,
                         enabled = !isConverting,
@@ -641,6 +842,308 @@ fun ReaderScreen(
             }
         }
     }
+
+    // Auto page turn timer.
+    LaunchedEffect(autoTurnSeconds, subPage, currentPage) {
+        if (autoTurnSeconds > 0) {
+            kotlinx.coroutines.delay(autoTurnSeconds * 1000L)
+            goNextPage()
+        }
+    }
+
+    if (inkMode) {
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 150.dp)
+                .clip(AppleLayout.chromeRadius)
+                .background(palette.chrome)
+                .border(0.5.dp, palette.separator, AppleLayout.chromeRadius)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            InkColors.forEach { color ->
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color(color))
+                        .border(
+                            if (!eraserMode && inkColor == color) 2.5.dp else 0.5.dp,
+                            if (!eraserMode && inkColor == color) palette.tint else palette.separator,
+                            CircleShape
+                        )
+                        .clickable { inkColor = color; eraserMode = false }
+                )
+            }
+            Text(
+                "橡皮", style = AppleType.subheadline,
+                color = if (eraserMode) palette.tint else palette.label,
+                modifier = Modifier.clickable { eraserMode = !eraserMode }.padding(6.dp)
+            )
+            Text(
+                "撤销", style = AppleType.subheadline, color = palette.label,
+                modifier = Modifier.clickable {
+                    if (pageStrokes.isNotEmpty()) onStrokesChange(pageStrokes.dropLast(1))
+                }.padding(6.dp)
+            )
+            Text(
+                "清除本页", style = AppleType.subheadline, color = palette.label,
+                modifier = Modifier.clickable { onStrokesChange(emptyList()) }.padding(6.dp)
+            )
+            Text(
+                "完成", style = AppleType.subheadline, color = palette.tint,
+                modifier = Modifier.clickable { inkMode = false }.padding(6.dp)
+            )
+        }
+    }
+
+    pendingNoteText?.let { selected ->
+        AlertDialog(
+            onDismissRequest = { pendingNoteText = null },
+            title = { Text("写笔记", style = AppleType.headline, color = palette.label) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(selected, style = AppleType.body, color = palette.secondaryLabel, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HighlightColors.forEach { color ->
+                            Box(
+                                modifier = Modifier.size(28.dp).clip(CircleShape)
+                                    .background(Color(color))
+                                    .border(
+                                        if (noteColor == color) 2.5.dp else 0.5.dp,
+                                        if (noteColor == color) palette.tint else palette.separator,
+                                        CircleShape
+                                    )
+                                    .clickable { noteColor = color }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = noteInput,
+                        onValueChange = { noteInput = it },
+                        label = { Text("想法") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onAddHighlight(selected, noteColor, noteInput.trim())
+                    pendingNoteText = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingNoteText = null }) { Text("取消") }
+            }
+        )
+    }
+
+    lookupWord?.let { word ->
+        AlertDialog(
+            onDismissRequest = { lookupWord = null },
+            title = { Text(word, style = AppleType.headline, color = palette.label) },
+            text = {
+                Text(
+                    lookupResult.ifBlank { "没有查到释义，检查网络后重试。" },
+                    style = AppleType.body, color = palette.label
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onAddVocab(word, lookupResult)
+                    lookupWord = null
+                }) { Text("加入生词本") }
+            },
+            dismissButton = {
+                TextButton(onClick = { lookupWord = null }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showMoreMenu) {
+        AlertDialog(
+            onDismissRequest = { showMoreMenu = false },
+            title = { Text("更多", style = AppleType.headline, color = palette.label) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    val items = listOf(
+                        "小窗模式",
+                        "书内搜索",
+                        "添加书签",
+                        "划线与笔记",
+                        if (readingMode == ReadingMode.ORIGINAL) "手写批注" else "手写批注（原版模式）",
+                        if (ttsController.isSpeaking) "停止听书" else "听书",
+                        "生词本（${vocab.size}）",
+                        "导出为 EPUB",
+                        "导出为 TXT",
+                        if (autoTurnSeconds == 0) "自动翻页：关" else "自动翻页：${autoTurnSeconds} 秒",
+                        if (keepScreenOn) "屏幕常亮：开" else "屏幕常亮：关",
+                        if (volumeKeysTurnPage) "音量键翻页：开" else "音量键翻页：关",
+                        if (showClockBattery) "沉浸时钟电量：开" else "沉浸时钟电量：关"
+                    )
+                    items.forEach { label ->
+                        Text(
+                            label, style = AppleType.body, color = palette.tint,
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                when {
+                                    label == "小窗模式" -> { showMoreMenu = false; onEnterPip() }
+                                    label == "书内搜索" -> { showMoreMenu = false; showSearchSheet = true }
+                                    label == "添加书签" -> { showMoreMenu = false; onAddBookmark() }
+                                    label == "划线与笔记" -> { showMoreMenu = false; showNotesSheet = true }
+                                    label.startsWith("手写批注") -> {
+                                        showMoreMenu = false
+                                        if (readingMode == ReadingMode.ORIGINAL) inkMode = !inkMode
+                                    }
+                                    label == "听书" || label == "停止听书" -> {
+                                        showMoreMenu = false
+                                        if (ttsController.isSpeaking) {
+                                            ttsController.stop()
+                                        } else {
+                                            val texts = editableParagraphs
+                                                .filter { it.pageIndex >= currentPage }
+                                                .take(120).map { it.text }
+                                            if (texts.isNotEmpty()) ttsController.speak(texts)
+                                        }
+                                    }
+                                    label.startsWith("生词本") -> { showMoreMenu = false; showVocabSheet = true }
+                                    label == "导出为 EPUB" -> { showMoreMenu = false; onExportBook("EPUB") }
+                                    label == "导出为 TXT" -> { showMoreMenu = false; onExportBook("TXT") }
+                                    label.startsWith("自动翻页") -> {
+                                        autoTurnSeconds = when (autoTurnSeconds) {
+                                            0 -> 15; 15 -> 30; 30 -> 60; else -> 0
+                                        }
+                                    }
+                                    label.startsWith("屏幕常亮") -> onKeepScreenOnChange(!keepScreenOn)
+                                    label.startsWith("音量键翻页") -> onVolumeKeysChange(!volumeKeysTurnPage)
+                                    label.startsWith("沉浸时钟") -> showClockBattery = !showClockBattery
+                                }
+                            }.padding(vertical = 13.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMoreMenu = false }) { Text("关闭") }
+            }
+        )
+    }
+
+
+    if (showNotesSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showNotesSheet = false },
+            sheetState = sheetState,
+            shape = AppleLayout.sheetRadius,
+            containerColor = palette.groupedBackground,
+            dragHandle = { SheetGrabber(palette) }
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().widthIn(max = 680.dp)
+                    .align(Alignment.CenterHorizontally)
+                    .padding(horizontal = 20.dp).padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text("划线与笔记", style = AppleType.title2, color = palette.label)
+                if (highlights.isEmpty()) {
+                    SheetEmptyText("长按选中文字，点颜色就能划线，点「笔记」写想法。", palette)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp)
+                            .clip(AppleLayout.cardRadius)
+                            .background(palette.card)
+                            .border(0.5.dp, palette.separator, AppleLayout.cardRadius)
+                    ) {
+                        items(highlights, key = { it.id }) { highlight ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        jumpToPage(highlight.pageIndex)
+                                        showNotesSheet = false
+                                    }
+                                    .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier.width(4.dp).heightIn(min = 36.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(Color(highlight.colorArgb))
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(highlight.selectedText, style = AppleType.body, color = palette.label, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                    if (highlight.note.isNotBlank()) {
+                                        Text(highlight.note, style = AppleType.footnote, color = palette.tint, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    Text("第 ${highlight.pageIndex + 1} 页", style = AppleType.caption, color = palette.secondaryLabel)
+                                }
+                                ChromeIconButton(Icons.Default.Delete, "删除划线", palette) {
+                                    onDeleteHighlight(highlight)
+                                }
+                            }
+                            Hairline(palette)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showVocabSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showVocabSheet = false },
+            sheetState = sheetState,
+            shape = AppleLayout.sheetRadius,
+            containerColor = palette.groupedBackground,
+            dragHandle = { SheetGrabber(palette) }
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().widthIn(max = 680.dp)
+                    .align(Alignment.CenterHorizontally)
+                    .padding(horizontal = 20.dp).padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text("生词本", style = AppleType.title2, color = palette.label)
+                if (vocab.isEmpty()) {
+                    SheetEmptyText("选中英文单词查词后，点「加入生词本」收藏。", palette)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp)
+                            .clip(AppleLayout.cardRadius)
+                            .background(palette.card)
+                            .border(0.5.dp, palette.separator, AppleLayout.cardRadius)
+                    ) {
+                        items(vocab, key = { it.id }) { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(entry.word, style = AppleType.headline, color = palette.label)
+                                    if (entry.definition.isNotBlank()) {
+                                        Text(entry.definition, style = AppleType.footnote, color = palette.secondaryLabel, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                ChromeIconButton(Icons.Default.Delete, "删除生词", palette) {
+                                    onDeleteVocab(entry)
+                                }
+                            }
+                            Hairline(palette)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 
     if (showAaSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -669,6 +1172,81 @@ fun ReaderScreen(
                         color = palette.secondaryLabel,
                         modifier = Modifier.padding(horizontal = 4.dp)
                     )
+                }
+
+                SettingsSection(title = "排版预设", palette = palette) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val presets = listOf("小说", "双语学习", "教材", "大字护眼")
+                        presets.forEach { name ->
+                            Box(
+                                modifier = Modifier.weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(palette.fill)
+                                    .clickable {
+                                        when (name) {
+                                            "小说" -> {
+                                                onTypographyChange(
+                                                    typography.copy(
+                                                        fontFamily = ReaderFontFamily.LXGW_WENKAI,
+                                                        fontSizeSp = 19f,
+                                                        lineHeightMultiplier = 1.75f,
+                                                        paragraphSpacingDp = 16f,
+                                                        horizontalMarginDp = 48f,
+                                                        bilingualInterleave = false
+                                                    )
+                                                )
+                                                onBackgroundChange(BackgroundPreset.WARM_PAPER)
+                                            }
+                                            "双语学习" -> {
+                                                onTypographyChange(
+                                                    typography.copy(
+                                                        fontFamily = ReaderFontFamily.MISANS,
+                                                        fontSizeSp = 18f,
+                                                        lineHeightMultiplier = 1.6f,
+                                                        paragraphSpacingDp = 12f,
+                                                        horizontalMarginDp = 44f,
+                                                        bilingualInterleave = true
+                                                    )
+                                                )
+                                                onBackgroundChange(BackgroundPreset.PURE_WHITE)
+                                            }
+                                            "教材" -> {
+                                                onTypographyChange(
+                                                    typography.copy(
+                                                        fontFamily = ReaderFontFamily.MISANS,
+                                                        fontSizeSp = 17f,
+                                                        lineHeightMultiplier = 1.5f,
+                                                        paragraphSpacingDp = 10f,
+                                                        horizontalMarginDp = 36f,
+                                                        bilingualInterleave = false
+                                                    )
+                                                )
+                                                onBackgroundChange(BackgroundPreset.PURE_WHITE)
+                                            }
+                                            else -> {
+                                                onTypographyChange(
+                                                    typography.copy(
+                                                        fontFamily = ReaderFontFamily.NOTO_SERIF_SC,
+                                                        fontSizeSp = 23f,
+                                                        lineHeightMultiplier = 1.85f,
+                                                        paragraphSpacingDp = 18f,
+                                                        horizontalMarginDp = 52f
+                                                    )
+                                                )
+                                                onBackgroundChange(BackgroundPreset.EYE_GREEN)
+                                            }
+                                        }
+                                    }
+                                    .padding(vertical = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(name, style = AppleType.subheadline, color = palette.tint)
+                            }
+                        }
+                    }
                 }
 
                 SettingsSection(title = "字体", palette = palette) {
@@ -936,7 +1514,10 @@ fun ReaderScreen(
                 }
 
                 Text(
-                    "MiSans 字体由小米提供；Inter 字体遵循 SIL Open Font License。苹果 SF Pro / 苹方因授权限制不内置，可通过「导入字体文件」使用你自己的字体。",
+                    "MiSans 字体由小米提供；Inter、霞鹜文楷、思源宋体遵循 SIL Open Font License。苹果 SF Pro / 苹方因授权限制不内置，可通过「导入字体文件」使用你自己的字体。\n当前设备：" +
+                                com.padreader.core.renderer.DeviceProfile.current().let {
+                                    "${it.displayName} · ${it.brand.penLabel}已适配"
+                                },
                     style = AppleType.caption,
                     color = palette.tertiaryLabel,
                     modifier = Modifier.padding(horizontal = 16.dp)
@@ -1235,8 +1816,7 @@ private fun AppleSegmentedControl(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight()
-                    .shadow(if (selected) 2.dp else 0.dp, RoundedCornerShape(8.dp), clip = false)
+                    .fillMaxHeight() 2.dp else 0.dp, RoundedCornerShape(8.dp), clip = false)
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (selected) palette.card else Color.Transparent)
                     .clickable(
@@ -1474,6 +2054,9 @@ private fun ReflowPageColumn(
     fontFamily: FontFamily,
     backgroundPreset: BackgroundPreset,
     scrollable: Boolean,
+    highlights: List<HighlightEntity> = emptyList(),
+    headerText: String? = null,
+    imageBaseDir: String? = null,
     modifier: Modifier = Modifier
 ) {
     val align = when (typography.textAlign) {
@@ -1492,10 +2075,35 @@ private fun ReflowPageColumn(
 
     @Composable
     fun BlockText(block: DisplayBlock) {
+        val imageName = block.text.trim()
+            .removePrefix("[[IMG:").removeSuffix("]]")
+            .takeIf { block.text.trim().startsWith("[[IMG:") }
+        if (imageName != null && imageBaseDir != null) {
+            val bitmap = remember(imageName, imageBaseDir) {
+                runCatching {
+                    android.graphics.BitmapFactory.decodeFile(
+                        java.io.File(imageBaseDir, imageName).absolutePath
+                    )
+                }.getOrNull()
+            }
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 520.dp)
+                        .padding(vertical = 12.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+                return
+            }
+        }
         val isHeading = block.headingLevel > 0
         val formatted = if (block.indent && !isHeading) "　　" + block.text.trimStart() else block.text
         Text(
-            text = formatted,
+            text = annotatedWithHighlights(formatted, highlights),
             color = if (block.isChineseSentence) textColor.copy(alpha = 0.74f) else textColor,
             fontFamily = fontFamily,
             fontWeight = if (isHeading) FontWeight.Bold else bodyWeight,
@@ -1517,6 +2125,19 @@ private fun ReflowPageColumn(
     }
 
     Column(modifier = modifier) {
+        if (!headerText.isNullOrBlank() && !scrollable) {
+            Text(
+                text = headerText,
+                color = textColor.copy(alpha = 0.45f),
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = typography.horizontalMarginDp.dp)
+                    .padding(top = 10.dp)
+            )
+        }
         if (scrollable) {
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -1647,11 +2268,11 @@ private fun buildDisplayBlocks(
 private fun splitEnglishSentences(text: String): List<String> {
     // Protect abbreviations and initials from being treated as sentence ends.
     val protected = text
-        .replace(Regex("(?i)\b(Mr|Mrs|Ms|Dr|St|Prof|Sr|Jr|vs|etc)\."), "$1\u0001")
-        .replace(Regex("\b([A-Z])\.(?=[A-Z])"), "$1\u0001")
-        .replace(Regex("(\d)\.(\d)"), "$1\u0001$2")
+        .replace(Regex("(?i)\\b(Mr|Mrs|Ms|Dr|St|Prof|Sr|Jr|vs|etc)\\."), "$1\u0001")
+        .replace(Regex("\\b([A-Z])\\.(?=[A-Z])"), "$1\u0001")
+        .replace(Regex("(\\d)\\.(\\d)"), "$1\u0001$2")
     return protected
-        .split(Regex("(?<=[.!?])\s+(?=[\"“'‘(A-Z0-9])"))
+        .split(Regex("(?<=[.!?])\\s+(?=[\"“'‘(A-Z0-9])"))
         .map { it.replace('\u0001', '.').trim() }
         .filter { it.isNotEmpty() }
 }
@@ -1711,6 +2332,7 @@ private fun paginateBlocksEstimated(
     }
 
     fun estimatedHeight(block: DisplayBlock, text: String = block.text): Float {
+        if (text.trim().startsWith("[[IMG:")) return 340f
         val fontSize = when {
             block.headingLevel > 0 -> typography.fontSizeSp * 1.38f
             block.isChineseSentence -> typography.fontSizeSp * 0.96f
@@ -1803,4 +2425,67 @@ private fun paginateBlocksEstimated(
     }
     if (current.isNotEmpty() || pages.isEmpty()) pages.add(current)
     return pages
+}
+
+@Composable
+private fun SelectionActionBar(
+    palette: ApplePalette,
+    onHighlight: (Long) -> Unit,
+    onNote: () -> Unit,
+    onLookup: () -> Unit,
+    onCopy: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .clip(AppleLayout.chromeRadius)
+            .background(palette.chrome)
+            .border(0.5.dp, palette.separator, AppleLayout.chromeRadius)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        HighlightColors.forEach { color ->
+            Box(
+                modifier = Modifier.size(26.dp).clip(CircleShape)
+                    .background(Color(color))
+                    .border(0.5.dp, palette.separator, CircleShape)
+                    .clickable { onHighlight(color) }
+            )
+        }
+        Text("笔记", style = AppleType.subheadline, color = palette.tint,
+            modifier = Modifier.clickable { onNote() }.padding(6.dp))
+        Text("查词", style = AppleType.subheadline, color = palette.tint,
+            modifier = Modifier.clickable { onLookup() }.padding(6.dp))
+        Text("复制", style = AppleType.subheadline, color = palette.label,
+            modifier = Modifier.clickable { onCopy() }.padding(6.dp))
+    }
+}
+
+@Composable
+private fun ClockBatteryOverlay(palette: ApplePalette, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var text by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                .format(java.util.Date())
+            val battery = runCatching {
+                val manager = context.getSystemService(android.content.Context.BATTERY_SERVICE)
+                    as android.os.BatteryManager
+                manager.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            }.getOrDefault(-1)
+            text = if (battery >= 0) "$time · $battery%" else time
+            kotlinx.coroutines.delay(20_000)
+        }
+    }
+    Text(
+        text,
+        style = AppleType.footnote,
+        color = palette.secondaryLabel,
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.chrome.copy(alpha = 0.85f))
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+    )
 }
