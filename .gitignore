@@ -1,0 +1,12 @@
+*.iml
+.gradle/
+build/
+app/build/
+core/*/build/
+feature/*/build/
+local.properties
+.idea/
+*.apk
+*.aab
+# MiSans font files are downloaded at build time, not redistributed here.
+feature/reader/src/main/res/font/misans_*.ttf

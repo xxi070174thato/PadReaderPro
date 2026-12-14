@@ -1,0 +1,43 @@
+name: Build Debug APK
+
+on:
+  push:
+    branches: [ "**" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Fetch MiSans fonts from Xiaomi (not redistributed in this repo)
+        run: |
+          curl -L -o /tmp/MiSans.zip https://hyperos.mi.com/font-download/MiSans.zip
+          cd feature/reader/src/main/res/font
+          for w in Light Regular Medium Semibold Bold; do
+            unzip -o -j /tmp/MiSans.zip "MiSans/ttf/MiSans-$w.ttf"
+            mv "MiSans-$w.ttf" "misans_$(echo $w | tr '[:upper:]' '[:lower:]').ttf"
+          done
+          ls -lh
+
+      - name: Build Debug APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PadReaderPro-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
