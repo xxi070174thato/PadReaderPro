@@ -302,8 +302,6 @@ fun ReaderScreen(
             return
         }
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        }
-        }
         if (pageTurnMode == PageTurnMode.CURL_3D) {
             scope.launch {
                 curlIsForward = forward
