@@ -390,7 +390,7 @@ object EbookParsers {
             if (block.startsWith("<w:tbl>")) {
                 for (row in Regex("(?is)<w:tr[ >].*?</w:tr>").findAll(block)) {
                     val cells = Regex("(?is)<w:tc[ >].*?</w:tc>").findAll(row.value).map { cell ->
-                        Regex("(?is)<w:t(?:\s[^>]*)?>(.*?)</w:t>").findAll(cell.value)
+                        Regex("(?is)<w:t(?:\\s[^>]*)?>(.*?)</w:t>").findAll(cell.value)
                             .joinToString("") { unescapeHtml(it.groupValues[1]) }
                     }.toList()
                     if (cells.any { it.isNotBlank() }) {
@@ -400,7 +400,7 @@ object EbookParsers {
                 continue
             }
             val style = Regex("w:pStyle w:val=\"([^\"]+)\"").find(block)?.groupValues?.get(1) ?: ""
-            var text = Regex("(?is)<w:t(?:\s[^>]*)?>(.*?)</w:t>").findAll(block)
+            var text = Regex("(?is)<w:t(?:\\s[^>]*)?>(.*?)</w:t>").findAll(block)
                 .joinToString("") { unescapeHtml(it.groupValues[1]) }
             val isList = block.contains("<w:numPr>") || style.contains("List", true)
             if (isList && text.isNotBlank()) text = "• $text"

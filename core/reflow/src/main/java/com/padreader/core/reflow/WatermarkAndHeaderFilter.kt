@@ -39,7 +39,7 @@ object WatermarkAndHeaderFilter {
      * or quotes (dialogue like "嗯。") are never removed.
      */
     fun removeRepeatedHeadersFooters(paragraphs: List<EditableParagraph>): List<EditableParagraph> {
-        fun normalize(text: String) = text.trim().replace(Regex("\d+"), "#")
+        fun normalize(text: String) = text.trim().replace(Regex("\\d+"), "#")
         val byPage = paragraphs.groupBy { it.pageIndex }
         val edgeIds = HashSet<String>()
         val pagesByText = mutableMapOf<String, MutableSet<Int>>()
