@@ -700,7 +700,7 @@ private fun LibrarySegmentedControl(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight() 2.dp else 0.dp, RoundedCornerShape(8.dp), clip = false)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (selected) palette.card else Color.Transparent)
                     .clickable(
@@ -735,7 +735,7 @@ private fun ImportButton(palette: ApplePalette, onClick: () -> Unit) {
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(22.dp))
             .background(palette.tint)
-            .combinedClickable(interactionSource = interaction, indication = null, onClick = onClick, onLongClick = onLongClick)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -826,7 +826,7 @@ private fun ContinueReadingCard(
             .clip(AppleLayout.cardRadius)
             .background(palette.card)
             .border(0.5.dp, palette.separator, AppleLayout.cardRadius)
-            .combinedClickable(interactionSource = interaction, indication = null, onClick = onClick, onLongClick = onLongClick)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(20.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(20.dp)
@@ -868,7 +868,7 @@ private fun BookCard(
     Column(
         modifier = Modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .combinedClickable(interactionSource = interaction, indication = null, onClick = onClick, onLongClick = onLongClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Box {

@@ -1814,7 +1814,7 @@ private fun AppleSegmentedControl(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight() 2.dp else 0.dp, RoundedCornerShape(8.dp), clip = false)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (selected) palette.card else Color.Transparent)
                     .clickable(
