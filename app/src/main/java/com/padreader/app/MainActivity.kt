@@ -982,6 +982,8 @@ class MainActivity : ComponentActivity() {
                                     dao.addReadingSeconds(date, book.id, 30)
                                 }
                             }
+                            var turnSignal by remember { mutableStateOf(0) }
+                            var turnForward by remember { mutableStateOf(true) }
                             DisposableEffect(book.id, volumeKeys) {
                                 volumeKeysTurnPage = volumeKeys
                                 onVolumePageTurn = { forward ->
@@ -1002,8 +1004,6 @@ class MainActivity : ComponentActivity() {
                             var customFontName by remember {
                                 mutableStateOf(fontPrefs.getString("custom_font_name", null))
                             }
-                            var turnSignal by remember { mutableStateOf(0) }
-                            var turnForward by remember { mutableStateOf(true) }
                             var readerError by remember { mutableStateOf<String?>(null) }
                             var pageImageRects by remember {
                                 mutableStateOf<List<android.graphics.RectF>>(emptyList())
@@ -1187,7 +1187,7 @@ class MainActivity : ComponentActivity() {
                                             var failedPages = 0
                                             for (p in pageOrder) {
                                               try {
-                                                kotlinx.coroutines.ensureActive()
+                                                kotlinx.coroutines.currentCoroutineContext().let { ctx -> if (!ctx[kotlinx.coroutines.Job]!!.isActive) throw kotlinx.coroutines.CancellationException() }
                                                 convertProgressText = "正在整书识别第 ${p + 1} / ${book.totalPages} 页..."
                                                 val chars = pdfEngine.extractChars(p)
                                                 val size = pdfEngine.getPageSize(p)

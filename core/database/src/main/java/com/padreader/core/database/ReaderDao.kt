@@ -20,6 +20,12 @@ interface ReaderDao {
     @Query("UPDATE books SET currentPage = :page, reflowBlockId = :blockId, readingMode = :mode, lastReadAt = :ts WHERE id = :bookId")
     suspend fun updateProgress(bookId: String, page: Int, blockId: String?, mode: String, ts: Long = System.currentTimeMillis())
 
+    @Query("UPDATE books SET currentPage = :page, readingMode = :mode, lastReadAt = :ts WHERE id = :bookId")
+    suspend fun updateProgressKeepLocator(bookId: String, page: Int, mode: String, ts: Long = System.currentTimeMillis())
+
+    @Query("UPDATE books SET locatorParagraphId = :paragraphId, locatorOffset = :offset, reflowBlockId = :paragraphId, currentPage = :page, lastReadAt = :ts WHERE id = :bookId")
+    suspend fun updateLocator(bookId: String, paragraphId: String, offset: Int, page: Int, ts: Long = System.currentTimeMillis())
+
     @Query("UPDATE books SET editablePdfPath = :path WHERE id = :bookId")
     suspend fun updateEditablePdfPath(bookId: String, path: String)
 
