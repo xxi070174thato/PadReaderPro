@@ -65,6 +65,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -348,22 +349,6 @@ fun ReaderScreen(
             if (turnForward) goNextPage() else goPrevPage()
         }
     }
-    var locatorRestored by remember { mutableStateOf(false) }
-    LaunchedEffect(pagination, initialLocatorId) {
-        if (!locatorRestored && initialLocatorId != null && pagination.leftPages.isNotEmpty()) {
-            val index = pagination.leftPages.indexOfFirst { page ->
-                page.any { it.id == initialLocatorId }
-            }
-            if (index >= 0) {
-                subPage = if (isDualPage) index / 2 * 2 else index
-                locatorRestored = true
-            }
-        }
-    }
-    LaunchedEffect(subPage, pagination) {
-        val first = pagination.leftPages.getOrNull(subPage)?.firstOrNull()
-        if (first != null) onLocatorChange(first.id, first.pageIndex)
-    }
     val jumpToPage = { page: Int ->
         if (pagedReflow && pageSources.isNotEmpty()) {
             val index = pageSources.indexOfFirst { it >= page }
@@ -492,6 +477,22 @@ fun ReaderScreen(
                 page.firstOrNull()?.pageIndex ?: currentPage
             }
         }
+        var locatorRestored by remember { mutableStateOf(false) }
+        LaunchedEffect(pagination, initialLocatorId) {
+            if (!locatorRestored && initialLocatorId != null && pagination.leftPages.isNotEmpty()) {
+                val index = pagination.leftPages.indexOfFirst { page ->
+                    page.any { it.id == initialLocatorId }
+                }
+                if (index >= 0) {
+                    subPage = if (isDualPage) index / 2 * 2 else index
+                    locatorRestored = true
+                }
+            }
+        }
+        LaunchedEffect(subPage, pagination) {
+            val first = pagination.leftPages.getOrNull(subPage)?.firstOrNull()
+            if (first != null) onLocatorChange(first.id, first.pageIndex)
+        }
         LaunchedEffect(pagination) {
             if (pagedReflow && pagination.leftPages.isNotEmpty()) {
                 val index = pagination.leftPages.indexOfFirst { page ->
@@ -559,7 +560,7 @@ fun ReaderScreen(
                         .offset { IntOffset(slideOffsetX.roundToInt(), 0) }
                         .padding(horizontal = 24.dp, vertical = 16.dp)
                         .onSizeChanged { rowSize = it }
-                        .androidx.compose.foundation.gestures.transformable(transformState)
+                        .transformable(transformState)
                         .graphicsLayer {
                             renderEffect = colorEffect
                             scaleX = zoomScale
@@ -2203,9 +2204,10 @@ private fun ReflowPageColumn(
                     }.getOrNull()
                 }
             }
-            if (bitmap != null) {
+            val loadedBitmap = bitmap
+            if (loadedBitmap != null) {
                 Image(
-                    bitmap = bitmap.asImageBitmap(),
+                    bitmap = loadedBitmap.asImageBitmap(),
                     contentDescription = null,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
