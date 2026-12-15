@@ -27,7 +27,14 @@ object SmartTypesetter {
         paragraphs: List<EditableParagraph>,
         fromPdf: Boolean = false
     ): List<EditableParagraph> {
-        val cleaned = paragraphs
+        // PDF reflow follows the original layout exactly: page, then
+        // column, then vertical position on the page.
+        val ordered = if (fromPdf) {
+            paragraphs.sortedWith(
+                compareBy({ it.pageIndex }, { it.columnIndex }, { it.anchorY })
+            )
+        } else paragraphs
+        val cleaned = ordered
             .map {
                 if (it.text.trim().startsWith("[[IMG:")) it
                 else it.copy(text = cleanText(it.text, it.headingLevel > 0))

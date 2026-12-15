@@ -1180,10 +1180,10 @@ class MainActivity : ComponentActivity() {
                                             isConverting = true
                                             val allParagraphs = mutableListOf<EditableParagraph>()
                                             // 一次完整解析整本书（0 .. totalPages - 1）
-                                            // Foreground first: start at the page being
-                                            // read, then wrap around the book.
-                                            val pageOrder = (currentPage until book.totalPages) +
-                                                (0 until currentPage)
+                                            // Strictly in original PDF order: page 1 to
+                                            // the last page, so reflow never scrambles
+                                            // the book.
+                                            val pageOrder = 0 until book.totalPages
                                             var failedPages = 0
                                             for (p in pageOrder) {
                                               try {

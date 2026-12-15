@@ -10,8 +10,8 @@ android {
         applicationId = "com.padreader.app"
         minSdk = 33
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.8.0"
+        versionCode = 9
+        versionName = "1.8.1"
     }
     buildTypes {
         release {

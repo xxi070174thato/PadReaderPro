@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
@@ -305,22 +306,31 @@ fun ReaderScreen(
         SpreadLayoutCalculator.getSpreadForPage(currentPage, totalPages, isDualPage)
     }
 
+    var turnJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     fun turnTo(target: Int, forward: Boolean) {
+        // One animation at a time; a new turn cancels the old one instead
+        // of competing animateTo calls freezing the overlay mid-page.
+        turnJob?.cancel()
         if (target == currentPage) {
-            scope.launch { curlAnim.animateTo(0f, AppleMotion.settle) }
+            turnJob = scope.launch { curlAnim.animateTo(0f, AppleMotion.settle) }
             return
         }
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        // Change the page first so the new page is already underneath;
+        // the curl overlay then plays over it and always settles to 0.
+        onPageChange(target)
         if (pageTurnMode == PageTurnMode.CURL_3D) {
-            scope.launch {
-                curlIsForward = forward
-                if (curlAnim.value < 0.08f) curlAnim.snapTo(0.08f)
-                curlAnim.animateTo(1f, AppleMotion.page)
-                curlAnim.snapTo(0f)
-                onPageChange(target)
+            curlIsForward = forward
+            turnJob = scope.launch {
+                try {
+                    curlAnim.snapTo(0.55f)
+                    curlAnim.animateTo(1f, AppleMotion.page)
+                } finally {
+                    curlAnim.snapTo(0f)
+                }
             }
         } else {
-            onPageChange(target)
+            turnJob = scope.launch { curlAnim.snapTo(0f) }
         }
     }
     val pageStep = if (isDualPage) 2 else 1
@@ -383,6 +393,7 @@ fun ReaderScreen(
                         if (pageTurnMode == PageTurnMode.CURL_3D) {
                             curlIsForward = totalDrag < 0f
                             val p = (abs(totalDrag) / (w * 0.65f)).coerceIn(0f, 0.95f)
+                            turnJob?.cancel()
                             scope.launch { curlAnim.snapTo(p) }
                         } else if (pageTurnMode == PageTurnMode.SLIDE) {
                             slideOffsetX = totalDrag
@@ -836,7 +847,7 @@ fun ReaderScreen(
             enter = fadeIn(AppleMotion.chrome) + slideInVertically(AppleMotion.chromeOffset) { -it / 2 },
             exit = fadeOut(AppleMotion.chrome) + slideOutVertically(AppleMotion.chromeOffset) { -it / 2 }
         ) {
-            Row(
+            Box(
                 modifier = Modifier
                     .statusBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp)
@@ -845,10 +856,14 @@ fun ReaderScreen(
                     .clip(AppleLayout.chromeRadius)
                     .background(palette.chrome)
                     .border(0.5.dp, palette.separator, AppleLayout.chromeRadius)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
-                ChromeIconButton(Icons.AutoMirrored.Filled.ArrowBack, "返回书架", palette, onBack)
+                Row(
+                    modifier = Modifier.align(Alignment.CenterStart),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ChromeIconButton(Icons.AutoMirrored.Filled.ArrowBack, "返回书架", palette, onBack)
+                }
                 Text(
                     bookTitle,
                     style = AppleType.headline,
@@ -856,11 +871,19 @@ fun ReaderScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 150.dp)
                 )
-                ChromeIconButton(Icons.AutoMirrored.Filled.List, "目录与书签", palette) { showTocSheet = true }
-                ChromeIconButton(Icons.Default.FormatSize, "排版与阅读设置", palette) { showAaSheet = true }
-                ChromeIconButton(Icons.Default.MoreVert, "更多", palette) { showMoreMenu = true }
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ChromeIconButton(Icons.Default.Palette, "背景颜色", palette) { showAaSheet = true }
+                    ChromeIconButton(Icons.AutoMirrored.Filled.List, "目录与书签", palette) { showTocSheet = true }
+                    ChromeIconButton(Icons.Default.FormatSize, "排版与阅读设置", palette) { showAaSheet = true }
+                    ChromeIconButton(Icons.Default.MoreVert, "更多", palette) { showMoreMenu = true }
+                }
             }
         }
 
@@ -1275,6 +1298,23 @@ fun ReaderScreen(
                         color = palette.secondaryLabel,
                         modifier = Modifier.padding(horizontal = 4.dp)
                     )
+                }
+
+                SettingsSection(title = "背景颜色", palette = palette) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        BackgroundPreset.entries.filter { it != BackgroundPreset.CUSTOM }.forEach { preset ->
+                            ThemeSwatch(
+                                preset = preset,
+                                selected = backgroundPreset == preset,
+                                palette = palette,
+                                onClick = { onBackgroundChange(preset) }
+                            )
+                        }
+                    }
                 }
 
                 SettingsSection(title = "排版预设", palette = palette) {
