@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "PadReader Pro" },
+    { "name": "EntryAbility_desc", "value": "为平板设计的 PDF 与小说阅读器" },
+    { "name": "EntryAbility_label", "value": "PadReader Pro" }
+  ]
+}
