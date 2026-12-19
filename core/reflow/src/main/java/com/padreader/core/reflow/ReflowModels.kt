@@ -45,7 +45,13 @@ data class ReflowTypographyConfig(
     /** Interleave English and Chinese sentences for bilingual books. */
     val bilingualInterleave: Boolean = true,
     /** Editorial cleanup: spacing, punctuation, paragraph repair. */
-    val smartTypesetting: Boolean = true
+    val smartTypesetting: Boolean = true,
+    /** Two-character first-line indent for Chinese paragraphs (default on). */
+    val firstLineIndent: Boolean = true,
+    /** false = left/right swipe turns, true = up/down swipe turns. */
+    val verticalPageTurn: Boolean = false,
+    /** Custom background ARGB; 0 = use the preset colour. */
+    val customBackgroundArgb: Long = 0L
 )
 
 data class EditableParagraph(

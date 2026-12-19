@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -67,6 +68,20 @@ interface ReaderDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveReflowCacheBatch(caches: List<ReflowCacheEntity>)
+
+    @Query("DELETE FROM reflow_cache WHERE bookId = :bookId AND mode = :mode")
+    suspend fun deleteReflowCacheMode(bookId: String, mode: String)
+
+    /**
+     * Replace a book's whole reflow cache atomically. Plain REPLACE left
+     * stale page/chunk rows behind when a re-parse produced fewer
+     * paragraphs, mixing old and new text (ghost paragraphs, disorder).
+     */
+    @Transaction
+    suspend fun replaceReflowCache(bookId: String, mode: String, caches: List<ReflowCacheEntity>) {
+        deleteReflowCacheMode(bookId, mode)
+        saveReflowCacheBatch(caches)
+    }
 
     @Query("SELECT * FROM highlights WHERE bookId = :bookId ORDER BY pageIndex ASC, createdAt ASC")
     fun observeHighlights(bookId: String): Flow<List<HighlightEntity>>

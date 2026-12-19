@@ -33,14 +33,23 @@ data class Pagination(
 fun buildDisplayBlocks(
     paragraphs: List<EditableParagraph>,
     interleave: Boolean,
-    smart: Boolean
+    smart: Boolean,
+    firstLineIndent: Boolean = true,
+    shouldContinue: () -> Boolean = { true }
 ): List<DisplayBlock> {
-    fun cleaned(para: EditableParagraph): String =
+    // cleanText runs ~17 regex passes; memoise per paragraph so the
+    // look-ahead for bilingual pairing never cleans the same text twice.
+    val cleanCache = HashMap<String, String>()
+    fun cleaned(para: EditableParagraph): String = cleanCache.getOrPut(para.id) {
         if (smart) SmartTypesetter.cleanText(para.text, para.headingLevel > 0) else para.text.trim()
+    }
 
     val blocks = mutableListOf<DisplayBlock>()
     var i = 0
     while (i < paragraphs.size) {
+        if (i % 64 == 0 && !shouldContinue()) {
+            throw kotlinx.coroutines.CancellationException("pagination superseded")
+        }
         val para = paragraphs[i]
         val next = paragraphs.getOrNull(i + 1)
         val paraText = cleaned(para)
@@ -89,7 +98,7 @@ fun buildDisplayBlocks(
                     text = paraText,
                     headingLevel = para.headingLevel,
                     pageIndex = para.pageIndex,
-                    indent = SmartTypesetter.isChineseDominant(paraText),
+                    indent = firstLineIndent && SmartTypesetter.isChineseDominant(paraText),
                     spacingAfterDp = if (para.headingLevel > 0) 10f else 14f
                 )
             )
@@ -147,7 +156,8 @@ fun paginateBlocksEstimated(
     textHeightDp: Float,
     typography: ReflowTypographyConfig,
     fontScale: Float,
-    imageHeightsDp: Map<String, Float> = emptyMap()
+    imageHeightsDp: Map<String, Float> = emptyMap(),
+    shouldContinue: () -> Boolean = { true }
 ): List<List<DisplayBlock>> {
     if (blocks.isEmpty() || textHeightDp <= 0f) return listOf(emptyList())
     val capacity = textHeightDp * 0.94f
@@ -158,20 +168,23 @@ fun paginateBlocksEstimated(
     // matches what Compose actually lays out. Widths are in dp units
     // (textSize set in sp, treated 1:1 with dp for layout purposes).
     val measurePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    // Typefaces are built once per pagination, not once per token
+    // (the old code called Typeface.create for every measured word).
+    val baseTypeface = when (typography.fontFamily) {
+        com.padreader.core.reflow.ReaderFontFamily.SERIF,
+        com.padreader.core.reflow.ReaderFontFamily.LXGW_WENKAI,
+        com.padreader.core.reflow.ReaderFontFamily.NOTO_SERIF_SC ->
+            android.graphics.Typeface.SERIF
+        com.padreader.core.reflow.ReaderFontFamily.MONOSPACE ->
+            android.graphics.Typeface.MONOSPACE
+        else -> android.graphics.Typeface.DEFAULT
+    }
+    val boldTypeface = android.graphics.Typeface.create(
+        baseTypeface, android.graphics.Typeface.BOLD
+    )
     fun measuredTextWidth(text: String, fontSize: Float, bold: Boolean): Float {
         measurePaint.textSize = fontSize
-        val base = when (typography.fontFamily) {
-            com.padreader.core.reflow.ReaderFontFamily.SERIF,
-            com.padreader.core.reflow.ReaderFontFamily.LXGW_WENKAI,
-            com.padreader.core.reflow.ReaderFontFamily.NOTO_SERIF_SC ->
-                android.graphics.Typeface.SERIF
-            com.padreader.core.reflow.ReaderFontFamily.MONOSPACE ->
-                android.graphics.Typeface.MONOSPACE
-            else -> android.graphics.Typeface.DEFAULT
-        }
-        measurePaint.typeface = if (bold) {
-            android.graphics.Typeface.create(base, android.graphics.Typeface.BOLD)
-        } else base
+        measurePaint.typeface = if (bold) boldTypeface else baseTypeface
         return measurePaint.measureText(text)
     }
 
@@ -237,7 +250,10 @@ fun paginateBlocksEstimated(
         remaining = capacity
     }
 
-    for (block in blocks) {
+    for ((blockIndex, block) in blocks.withIndex()) {
+        if (blockIndex % 32 == 0 && !shouldContinue()) {
+            throw kotlinx.coroutines.CancellationException("pagination superseded")
+        }
         var rest = block
         while (true) {
             val height = estimatedHeight(rest)

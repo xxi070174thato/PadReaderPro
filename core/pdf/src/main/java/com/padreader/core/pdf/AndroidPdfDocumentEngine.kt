@@ -28,7 +28,7 @@ class AndroidPdfDocumentEngine(private val context: Context) : PdfDocumentEngine
     private var pdDocument: PDDocument? = null
     private var currentUri: Uri? = null
 
-    private val maxCacheKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt()
+    private val maxCacheKb = minOf(Runtime.getRuntime().maxMemory() / 1024L / 8L, 48L * 1024L).toInt()
     private val pageCache = object : LruCache<String, Bitmap>(maxCacheKb) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
@@ -82,7 +82,9 @@ class AndroidPdfDocumentEngine(private val context: Context) : PdfDocumentEngine
                     val bitmap = Bitmap.createBitmap(targetWidth.coerceAtLeast(1), targetHeight.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    pageCache.put(key, bitmap)
+                    // An image larger than the whole cache would evict
+                    // everything and then itself; don't cache it.
+                    if (bitmap.byteCount / 1024 < maxCacheKb) pageCache.put(key, bitmap)
                     bitmap
                 }
             }
@@ -204,6 +206,9 @@ class AndroidPdfDocumentEngine(private val context: Context) : PdfDocumentEngine
                     val image = xObject as? com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
                         ?: continue
                     if (image.width < 200 || image.height < 150) continue
+                    // Never decode a multi-megapixel embedded image at full
+                    // size just to re-encode it for reflow display.
+                    if (image.width.toLong() * image.height > 12_000_000L) continue
                     val bitmap = runCatching { image.image }.getOrNull() ?: continue
                     val out = java.io.ByteArrayOutputStream()
                     bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out)

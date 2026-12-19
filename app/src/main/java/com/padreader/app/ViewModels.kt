@@ -7,6 +7,8 @@ import com.padreader.core.database.ReaderDao
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -48,11 +50,24 @@ class ReaderViewModel(
     private val repository: BookRepository
 ) : ViewModel() {
 
+    private var progressJob: Job? = null
+    private var locatorJob: Job? = null
+
+    // Rapid page turns used to write Room (and re-emit the book Flow) on
+    // every turn. Debounce: only the settled position is persisted.
     fun saveProgress(bookId: String, page: Int, mode: String) {
-        viewModelScope.launch { repository.updateProgress(bookId, page, mode) }
+        progressJob?.cancel()
+        progressJob = viewModelScope.launch {
+            delay(450)
+            repository.updateProgress(bookId, page, mode)
+        }
     }
 
     fun saveLocator(bookId: String, paragraphId: String, page: Int) {
-        viewModelScope.launch { repository.updateLocator(bookId, paragraphId, page) }
+        locatorJob?.cancel()
+        locatorJob = viewModelScope.launch {
+            delay(700)
+            repository.updateLocator(bookId, paragraphId, page)
+        }
     }
 }

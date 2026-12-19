@@ -81,9 +81,12 @@ class MainActivity : ComponentActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (stylusController?.handleKeyEvent(event) == true) return true
         val focused = currentFocus
+        // Compose text fields focus the AndroidComposeView, not an
+        // EditText; onCheckIsTextEditor is the reliable signal. Without
+        // this, space/arrows in search/notes turned pages instead.
         val typing = focused is android.widget.EditText ||
-            focused?.javaClass?.name?.contains("TextField") == true
-        if (event.action == KeyEvent.ACTION_DOWN && onVolumePageTurn != null && !typing) {
+            focused?.onCheckIsTextEditor() == true
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && onVolumePageTurn != null && !typing) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT,
                 KeyEvent.KEYCODE_SPACE -> { onVolumePageTurn?.invoke(true); return true }
@@ -230,7 +233,7 @@ class MainActivity : ComponentActivity() {
                 format = format
             )
         )
-        dao.saveReflowCacheBatch(encodeCachedParagraphs(bookId, cleaned))
+        dao.replaceReflowCache(bookId, "EDITABLE_V2", encodeCachedParagraphs(bookId, cleaned))
     }
 
     private suspend fun buildBackupJson(
@@ -720,7 +723,7 @@ class MainActivity : ComponentActivity() {
                                                             format = format
                                                         )
                                                     )
-                                                    dao.saveReflowCacheBatch(encodeCachedParagraphs(bookId, cleaned))
+                                                    dao.replaceReflowCache(bookId, "EDITABLE_V2", encodeCachedParagraphs(bookId, cleaned))
                                                 }
                                             }
                                         }
@@ -860,6 +863,19 @@ class MainActivity : ComponentActivity() {
                         val book = books.firstOrNull { it.id == routeBookId } ?: activeBook
                         if (book != null) {
                             var currentPage by remember(book.id) { mutableIntStateOf(book.currentPage) }
+                            // Lifted from ReaderScreen so bitmap rendering uses
+                            // exactly the layout the reader will show; the old
+                            // split state could leave a forced spread blank.
+                            var dualPageOverride by remember(book.id) {
+                                val prefs = getSharedPreferences(
+                                    "reader_prefs", MODE_PRIVATE
+                                )
+                                mutableStateOf<Boolean?>(
+                                    if (prefs.contains("dual_page")) {
+                                        prefs.getBoolean("dual_page", false)
+                                    } else null
+                                )
+                            }
                             val isReflowOnly = book.format in EbookParsers.TEXT_FORMATS
                             var mode by remember(book.id) {
                                 mutableStateOf(
@@ -885,7 +901,7 @@ class MainActivity : ComponentActivity() {
                                         PageTurnMode.valueOf(
                                             readerPrefs.getString("page_turn", "") ?: ""
                                         )
-                                    }.getOrDefault(PageTurnMode.CURL_3D)
+                                    }.getOrDefault(PageTurnMode.FADE)
                                 )
                             }
                             LaunchedEffect(preset, pageTurnMode) {
@@ -915,7 +931,23 @@ class MainActivity : ComponentActivity() {
                                                 verticalMarginDp = o.optDouble("vMargin", 28.0).toFloat(),
                                                 continuousScroll = o.optBoolean("continuous"),
                                                 bilingualInterleave = o.optBoolean("bilingual", true),
-                                                smartTypesetting = o.optBoolean("smart", true)
+                                                smartTypesetting = o.optBoolean("smart", true),
+                                                firstLineIndent = o.optBoolean("indent", true),
+                                                verticalPageTurn = o.optBoolean("verticalTurn"),
+                                                customBackgroundArgb = o.optLong("customBg"),
+                                                textColorArgb = o.optLong("textColor"),
+                                                textAlign = runCatching {
+                                                    com.padreader.core.reflow.ReaderTextAlign
+                                                        .valueOf(o.optString("align"))
+                                                }.getOrDefault(
+                                                    com.padreader.core.reflow.ReaderTextAlign.JUSTIFY
+                                                ),
+                                                fontWeight = runCatching {
+                                                    com.padreader.core.reflow.ReaderFontWeight
+                                                        .valueOf(o.optString("weight"))
+                                                }.getOrDefault(
+                                                    com.padreader.core.reflow.ReaderFontWeight.NORMAL
+                                                )
                                             )
                                         }
                                     }.getOrNull() ?: when {
@@ -944,6 +976,12 @@ class MainActivity : ComponentActivity() {
                                     put("continuous", typography.continuousScroll)
                                     put("bilingual", typography.bilingualInterleave)
                                     put("smart", typography.smartTypesetting)
+                                    put("indent", typography.firstLineIndent)
+                                    put("verticalTurn", typography.verticalPageTurn)
+                                    put("customBg", typography.customBackgroundArgb)
+                                    put("textColor", typography.textColorArgb)
+                                    put("align", typography.textAlign.name)
+                                    put("weight", typography.fontWeight.name)
                                 }
                                 readerPrefs.edit().putString("typography", o.toString()).apply()
                             }
@@ -952,6 +990,12 @@ class MainActivity : ComponentActivity() {
                             var isConverting by remember { mutableStateOf(false) }
                             var convertProgressText by remember { mutableStateOf("") }
                             var convertJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+                            // Leaving the reader cancels conversion: the PDF
+                            // engine is shared, so a lingering job could
+                            // extract the next book into this book's cache.
+                            DisposableEffect(book.id) {
+                                onDispose { convertJob?.cancel() }
+                            }
                             var strokeSaveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
                             val bookmarks by dao.observeBookmarks(book.id).collectAsState(initial = emptyList())
                             val highlights by dao.observeHighlights(book.id).collectAsState(initial = emptyList())
@@ -1035,32 +1079,60 @@ class MainActivity : ComponentActivity() {
                                 onDispose { stylusController = null }
                             }
 
-                            LaunchedEffect(book.id, currentPage) {
+                            LaunchedEffect(book.id, currentPage, preset, typography.textColorArgb, dualPageOverride, mode, isInPipState.value) {
                               runCatching {
+                                val isSpread = (dualPageOverride ?: (
+                                    resources.configuration.orientation ==
+                                        android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                                    )) &&
+                                    resources.configuration.screenWidthDp >= 700 &&
+                                    !isInPipState.value
+                                // Reflow needs no page bitmap; rendering one
+                                // anyway wasted memory and the render lock.
+                                val needsBitmap = mode != ReadingMode.EDITABLE_REFLOW
+                                // Render the spread the reader displays
+                                // (even pairing), not currentPage+1 guess.
+                                val leftPage = if (isSpread) {
+                                    currentPage.coerceIn(0, (book.totalPages - 1).coerceAtLeast(0)) / 2 * 2
+                                } else currentPage
+                                val rightPage = leftPage + 1
                                 when {
+                                    !needsBitmap -> {
+                                        leftBmp = null; rightBmp = null
+                                        pageImageRects = emptyList()
+                                    }
                                     book.format == "PDF" -> {
                                         pdfEngine.open(Uri.parse(book.uriString))
                                         val metrics = resources.displayMetrics
-                                        val pageSize = pdfEngine.getPageSize(currentPage)
+                                        val pageSize = pdfEngine.getPageSize(leftPage)
                                         val aspect = if (pageSize.width > 0) {
                                             pageSize.height / pageSize.width
                                         } else 1.36f
-                                        val renderW = metrics.widthPixels.coerceIn(1200, 2400)
+                                        // Render at the size actually displayed:
+                                        // a spread page is ~half the window, not
+                                        // the full window (old code rendered both
+                                        // pages full-width: ~65MB of bitmaps).
+                                        val displayW = if (isSpread) {
+                                            metrics.widthPixels / 2
+                                        } else metrics.widthPixels
+                                        val renderW = displayW.coerceIn(900, 1800)
                                         val renderH = (renderW * aspect).toInt()
-                                            .coerceIn(400, 3400)
-                                        leftBmp = pdfEngine.renderPage(currentPage, renderW, renderH)
-                                        rightBmp = if (currentPage + 1 < book.totalPages) {
-                                            val nextSize = pdfEngine.getPageSize(currentPage + 1)
+                                            .coerceIn(400, 2600)
+                                        leftBmp = pdfEngine.renderPage(leftPage, renderW, renderH)
+                                        rightBmp = if (isSpread && rightPage < book.totalPages) {
+                                            val nextSize = pdfEngine.getPageSize(rightPage)
                                             val nextAspect = if (nextSize.width > 0) {
                                                 nextSize.height / nextSize.width
                                             } else aspect
                                             pdfEngine.renderPage(
-                                                currentPage + 1, renderW,
-                                                (renderW * nextAspect).toInt().coerceIn(400, 3400)
+                                                rightPage, renderW,
+                                                (renderW * nextAspect).toInt().coerceIn(400, 2600)
                                             )
                                         } else null
-                                        pageImageRects = runCatching {
-                                            val rects = pdfEngine.extractImageRects(currentPage)
+                                        pageImageRects = if (preset.shaderMode == 0 &&
+                                            typography.textColorArgb == 0L
+                                        ) emptyList() else runCatching {
+                                            val rects = pdfEngine.extractImageRects(leftPage)
                                             rects.map { r ->
                                                 android.graphics.RectF(
                                                     r.left / pageSize.width,
@@ -1073,16 +1145,20 @@ class MainActivity : ComponentActivity() {
                                         readerError = null
                                     }
                                     book.format in EbookParsers.COMIC_FORMATS -> {
+                                        // Sampled decode: a full-size scan page
+                                        // can be ~96MB; display needs far less.
                                         leftBmp = withContext(Dispatchers.IO) {
-                                            android.graphics.BitmapFactory.decodeFile(comicPageFile(book.id, currentPage).absolutePath)
+                                            decodeSampledBitmap(comicPageFile(book.id, leftPage))
                                         }
-                                        rightBmp = if (currentPage + 1 < book.totalPages) withContext(Dispatchers.IO) {
-                                            android.graphics.BitmapFactory.decodeFile(comicPageFile(book.id, currentPage + 1).absolutePath)
+                                        rightBmp = if (isSpread && rightPage < book.totalPages) {
+                                            withContext(Dispatchers.IO) {
+                                                decodeSampledBitmap(comicPageFile(book.id, rightPage))
+                                            }
                                         } else null
                                     }
                                     else -> { leftBmp = null; rightBmp = null }
                                 }
-                                repository.updateProgress(book.id, currentPage, mode.name)
+                                readerViewModel.saveProgress(book.id, currentPage, mode.name)
                               }.onFailure {
                                 if (it is kotlinx.coroutines.CancellationException) throw it
                                 readerError = "打开失败：${it.message ?: "文件可能已被移动或删除"}"
@@ -1140,11 +1216,19 @@ class MainActivity : ComponentActivity() {
                                                     pageSize.height / pageSize.width
                                                 } else 1.36f
                                                 val baseW = resources.displayMetrics.widthPixels
-                                                val renderW = (baseW * scale).toInt()
-                                                    .coerceIn(1600, 4200)
+                                                var renderW = (baseW * scale).toInt()
+                                                    .coerceIn(1400, 3000)
+                                                // Cap total pixels (~8MP = 32MB) and
+                                                // keep aspect instead of clamping
+                                                // width/height independently.
+                                                val maxPixels = 8_000_000.0
+                                                if (renderW.toDouble() * renderW * aspect > maxPixels) {
+                                                    renderW = kotlin.math.sqrt(maxPixels / aspect)
+                                                        .toInt().coerceAtLeast(800)
+                                                }
                                                 leftBmp = pdfEngine.renderPage(
                                                     currentPage, renderW,
-                                                    (renderW * aspect).toInt().coerceIn(400, 5800)
+                                                    (renderW * aspect).toInt().coerceAtLeast(400)
                                                 )
                                             }
                                         }
@@ -1167,7 +1251,7 @@ class MainActivity : ComponentActivity() {
                                                     SmartTypesetter.cleanParagraphs(parsed.paragraphs)
                                                 }
                                             }.onSuccess { cleaned ->
-                                                dao.saveReflowCacheBatch(encodeCachedParagraphs(book.id, cleaned))
+                                                dao.replaceReflowCache(book.id, "EDITABLE_V2", encodeCachedParagraphs(book.id, cleaned))
                                                 editableParagraphs = cleaned
                                                 Toast.makeText(this@MainActivity, "已重新解析全书", Toast.LENGTH_SHORT).show()
                                             }.onFailure {
@@ -1176,8 +1260,12 @@ class MainActivity : ComponentActivity() {
                                             isConverting = false
                                         }
                                     } else if (!isConverting) {
-                                        convertJob = scope.launch {
-                                            isConverting = true
+                                        // Whole-book layout/OCR/image work must
+                                        // not run on Main (old code froze the
+                                        // reader for the entire conversion).
+                                        convertJob = scope.launch(Dispatchers.Default) {
+                                          try {
+                                            withContext(Dispatchers.Main) { isConverting = true }
                                             val allParagraphs = mutableListOf<EditableParagraph>()
                                             // 一次完整解析整本书（0 .. totalPages - 1）
                                             // Strictly in original PDF order: page 1 to
@@ -1188,7 +1276,12 @@ class MainActivity : ComponentActivity() {
                                             for (p in pageOrder) {
                                               try {
                                                 kotlinx.coroutines.currentCoroutineContext().let { ctx -> if (!ctx[kotlinx.coroutines.Job]!!.isActive) throw kotlinx.coroutines.CancellationException() }
-                                                convertProgressText = "正在整书识别第 ${p + 1} / ${book.totalPages} 页..."
+                                                if (p % 5 == 0 || p == book.totalPages - 1) {
+                                                    withContext(Dispatchers.Main) {
+                                                        convertProgressText =
+                                                            "正在整书识别第 ${p + 1} / ${book.totalPages} 页..."
+                                                    }
+                                                }
                                                 val chars = pdfEngine.extractChars(p)
                                                 val size = pdfEngine.getPageSize(p)
                                                 val nativeParas = layoutAnalyzer.extractStructuredParagraphs(p, chars, size)
@@ -1220,6 +1313,11 @@ class MainActivity : ComponentActivity() {
                                                 // Keep embedded PDF images in reflow.
                                                 val pageImages = runCatching { pdfEngine.extractImages(p) }
                                                     .getOrDefault(emptyList())
+                                                val imageTops = runCatching {
+                                                    pdfEngine.extractImageRects(p)
+                                                        .map { it.top }
+                                                        .sorted()
+                                                }.getOrDefault(emptyList())
                                                 if (pageImages.isNotEmpty()) {
                                                     val dir = File(filesDir, "book_images/${book.id}")
                                                         .apply { mkdirs() }
@@ -1230,7 +1328,7 @@ class MainActivity : ComponentActivity() {
                                                             id = "pdfimg_${p}_$index",
                                                             pageIndex = p,
                                                             columnIndex = 0,
-                                                            anchorY = 1f,
+                                                            anchorY = imageTops.getOrElse(index) { size.height * 0.5f },
                                                             text = "[[IMG:$name]]"
                                                         )
                                                     }
@@ -1242,11 +1340,13 @@ class MainActivity : ComponentActivity() {
                                               }
                                             }
                                             if (failedPages > 0) {
-                                                Toast.makeText(
-                                                    this@MainActivity,
-                                                    "$failedPages 页识别失败，已跳过",
-                                                    Toast.LENGTH_LONG
-                                                ).show()
+                                                withContext(Dispatchers.Main) {
+                                                    Toast.makeText(
+                                                        this@MainActivity,
+                                                        "$failedPages 页识别失败，已跳过",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
                                             }
                                             val cleaned = withContext(Dispatchers.IO) {
                                                 SmartTypesetter.cleanParagraphs(
@@ -1256,19 +1356,39 @@ class MainActivity : ComponentActivity() {
                                                 )
                                             }
                                             if (cleaned.isEmpty()) {
-                                                Toast.makeText(this@MainActivity, "未检测到可识别文本", Toast.LENGTH_SHORT).show()
+                                                withContext(Dispatchers.Main) {
+                                                    Toast.makeText(this@MainActivity, "未检测到可识别文本", Toast.LENGTH_SHORT).show()
+                                                }
                                             } else {
-                                                convertProgressText = "正在重建整本可编辑 PDF..."
+                                                withContext(Dispatchers.Main) {
+                                                    convertProgressText = "正在重建整本可编辑 PDF..."
+                                                }
                                                 val res = editablePdfBuilder.buildEditablePdf(book.id, cleaned)
                                                 dao.updateEditablePdfPath(book.id, res.editablePdfPath)
                                                 val encoded = withContext(Dispatchers.IO) {
                                                     encodeCachedParagraphs(book.id, res.paragraphs)
                                                 }
-                                                dao.saveReflowCacheBatch(encoded)
-                                                editableParagraphs = res.paragraphs
-                                                Toast.makeText(this@MainActivity, "全书 ${book.totalPages} 页已完成重排，可在底部切换到可编辑重排", Toast.LENGTH_LONG).show()
+                                                dao.replaceReflowCache(book.id, "EDITABLE_V2", encoded)
+                                                withContext(Dispatchers.Main) {
+                                                    editableParagraphs = res.paragraphs
+                                                    Toast.makeText(this@MainActivity, "全书 ${book.totalPages} 页已完成重排，可在底部切换到可编辑重排", Toast.LENGTH_LONG).show()
+                                                }
                                             }
-                                            isConverting = false
+                                          } catch (e: kotlinx.coroutines.CancellationException) {
+                                            throw e
+                                          } catch (e: Exception) {
+                                            withContext(Dispatchers.Main) {
+                                                Toast.makeText(
+                                                    this@MainActivity,
+                                                    "整书识别失败：${e.message}",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                          } finally {
+                                            withContext(
+                                                kotlinx.coroutines.NonCancellable + Dispatchers.Main
+                                            ) { isConverting = false }
+                                          }
                                         }
                                     }
                                 },
@@ -1424,6 +1544,15 @@ class MainActivity : ComponentActivity() {
                                 onVolumeKeysChange = { value ->
                                     volumeKeys = value
                                     appPrefs.edit().putBoolean("volume_keys", value).apply()
+                                },
+                                dualPageOverride = dualPageOverride,
+                                onDualPageOverrideChange = { value ->
+                                    dualPageOverride = value
+                                    if (value != null) {
+                                        readerPrefs.edit()
+                                            .putBoolean("dual_page", value)
+                                            .apply()
+                                    }
                                 }
                             )
                         }
@@ -1432,6 +1561,25 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+/** Decode an image file sampled to display size (comic pages). */
+private fun decodeSampledBitmap(
+    file: File,
+    maxWidth: Int = 1800,
+    maxHeight: Int = 2600
+): android.graphics.Bitmap? {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= maxWidth ||
+        bounds.outHeight / (sample * 2) >= maxHeight
+    ) sample *= 2
+    return android.graphics.BitmapFactory.decodeFile(
+        file.absolutePath,
+        android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    )
 }
 
 private fun mergeOcrLinesToBookParagraphs(
@@ -1446,6 +1594,7 @@ private fun mergeOcrLinesToBookParagraphs(
     val buf = StringBuilder()
     var anchorY = lines.first().boundingBox.top
     var seq = 0
+    val leftEdge = lines.minOf { it.boundingBox.left }
 
     for (i in lines.indices) {
         val line = lines[i]
@@ -1463,7 +1612,6 @@ private fun mergeOcrLinesToBookParagraphs(
         } else buf.append(line.text)
 
         val next = lines.getOrNull(i + 1)
-        val leftEdge = lines.minOf { it.boundingBox.left }
         val endsSentence = line.text.trimEnd().lastOrNull() in listOf('.', '!', '?', '。', '！', '？', '”', '"')
         val lineIsShort = line.boundingBox.width() < maxLineWidth * 0.72f
         val nextIndented = next != null && (next.boundingBox.left - leftEdge) > medianHeight * 1.4f

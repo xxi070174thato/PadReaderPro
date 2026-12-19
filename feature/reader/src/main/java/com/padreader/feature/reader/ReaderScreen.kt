@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -17,13 +18,17 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -101,6 +106,7 @@ import com.padreader.core.database.HighlightEntity
 import com.padreader.core.database.VocabEntity
 import com.padreader.core.reflow.*
 import com.padreader.core.renderer.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
@@ -173,16 +179,17 @@ fun ReaderScreen(
     pageImageRects: List<android.graphics.RectF> = emptyList(),
     onRequestHighRes: (Float) -> Unit = {},
     onEnterPip: () -> Unit = {},
-    onCancelConvert: () -> Unit = {}
+    onCancelConvert: () -> Unit = {},
+    dualPageOverride: Boolean? = null,
+    onDualPageOverrideChange: (Boolean?) -> Unit = {}
 ) {
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    var dualPageOverride by remember { mutableStateOf<Boolean?>(null) }
     // Freeform / floating windows: only spread or compare when the window
     // is wide enough; narrow windows fall back to a single clean page.
     val windowWidthDp = configuration.screenWidthDp
-    val isDualPage = (dualPageOverride ?: isLandscape) && windowWidthDp >= 900 && !isInPip
-    val effectiveMode = if (readingMode == ReadingMode.COMPARE && windowWidthDp < 900) {
+    val isDualPage = (dualPageOverride ?: isLandscape) && windowWidthDp >= 700 && !isInPip
+    val effectiveMode = if (readingMode == ReadingMode.COMPARE && windowWidthDp < 700) {
         ReadingMode.EDITABLE_REFLOW
     } else readingMode
     var showChrome by remember { mutableStateOf(true) }
@@ -208,6 +215,32 @@ fun ReaderScreen(
     val activity = readerContext as? Activity
     val ttsController = remember { TtsController(readerContext) }
     DisposableEffect(Unit) { onDispose { ttsController.shutdown() } }
+    // Immersive fullscreen (HarmonyOS parity): system bars follow chrome;
+    // centre tap toggles both. Restored on dispose so the shelf is normal.
+    LaunchedEffect(showChrome) {
+        val controller = activity?.window?.insetsController ?: return@LaunchedEffect
+        if (showChrome) {
+            controller.show(
+                android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars()
+            )
+        } else {
+            controller.systemBarsBehavior =
+                android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(
+                android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars()
+            )
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            activity?.window?.insetsController?.show(
+                android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars()
+            )
+        }
+    }
     LaunchedEffect(keepScreenOn) {
         val window = activity?.window
         if (keepScreenOn) {
@@ -218,9 +251,23 @@ fun ReaderScreen(
     }
     val haptics = LocalHapticFeedback.current
 
+    // Custom background colour (HarmonyOS parity): one colour, applied to
+    // every format and page, persisted via typography.customBackgroundArgb.
+    val effectiveBgColor = if (backgroundPreset == BackgroundPreset.CUSTOM &&
+        typography.customBackgroundArgb != 0L
+    ) Color(typography.customBackgroundArgb) else backgroundPreset.bgColor
+    val effectiveBgTextColor = if (backgroundPreset == BackgroundPreset.CUSTOM &&
+        typography.customBackgroundArgb != 0L
+    ) {
+        val c = effectiveBgColor
+        val luminance = 0.299f * c.red + 0.587f * c.green + 0.114f * c.blue
+        if (luminance < 0.5f) Color(0xFFF5F5F5) else Color(0xFF1A1A1A)
+    } else backgroundPreset.textColor
     val darkChrome = backgroundPreset == BackgroundPreset.DARK_NIGHT ||
         backgroundPreset == BackgroundPreset.SOFT_GRAY ||
-        backgroundPreset == BackgroundPreset.SEPIA_DARK
+        backgroundPreset == BackgroundPreset.SEPIA_DARK ||
+        (backgroundPreset == BackgroundPreset.CUSTOM &&
+            effectiveBgTextColor == Color(0xFFF5F5F5))
     val palette = applePalette(darkChrome)
 
     // Reading fonts. Bundled families are remembered once; a custom imported
@@ -283,13 +330,22 @@ fun ReaderScreen(
     }
 
     val scope = rememberCoroutineScope()
-    val curlAnim = remember { Animatable(0f) }
-    var curlIsForward by remember { mutableStateOf(true) }
+    // Instant turn + short fade (HarmonyOS parity). turnFade is only a
+    // visual overlay alpha; it never gates commands, so a cancelled or
+    // interrupted animation cannot freeze reading (the old curl could:
+    // reflow drags never reset it and its finally-reset was swallowed by
+    // coroutine cancellation).
+    val turnFade = remember { Animatable(0f) }
     var slideOffsetX by remember { mutableFloatStateOf(0f) }
+    var slideOffsetY by remember { mutableFloatStateOf(0f) }
     // Paged reflow paginates the whole book into screen pages, independent
     // of the original PDF pages: subPage is the screen page, subPageCount
     // the total. Original PDF page is kept only for progress/bookmarks.
     var subPage by remember { mutableIntStateOf(0) }
+    val continuousListState = rememberLazyListState()
+    // Anchor block for repagination: rotation/font changes must return to
+    // the same text, not the start of the source PDF page/chapter.
+    var anchorBlockId by remember { mutableStateOf(initialLocatorId) }
     var subPageCount by remember { mutableIntStateOf(1) }
     var pageSources by remember { mutableStateOf<List<Int>>(emptyList()) }
     val density = LocalDensity.current
@@ -307,53 +363,100 @@ fun ReaderScreen(
     }
 
     var turnJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    fun turnTo(target: Int, forward: Boolean) {
-        // One animation at a time; a new turn cancels the old one instead
-        // of competing animateTo calls freezing the overlay mid-page.
+    fun playTurnFade() {
         turnJob?.cancel()
-        if (target == currentPage) {
-            turnJob = scope.launch { curlAnim.animateTo(0f, AppleMotion.settle) }
+        if (pageTurnMode == PageTurnMode.NONE) {
+            turnJob = scope.launch { turnFade.snapTo(0f) }
             return
         }
-        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        // Change the page first so the new page is already underneath;
-        // the curl overlay then plays over it and always settles to 0.
-        onPageChange(target)
-        if (pageTurnMode == PageTurnMode.CURL_3D) {
-            curlIsForward = forward
-            turnJob = scope.launch {
-                try {
-                    curlAnim.snapTo(0.55f)
-                    curlAnim.animateTo(1f, AppleMotion.page)
-                } finally {
-                    curlAnim.snapTo(0f)
-                }
+        turnJob = scope.launch {
+            try {
+                turnFade.snapTo(0.45f)
+                turnFade.animateTo(0f, tween(durationMillis = 200))
+            } finally {
+                // Non-suspending reset path: even if this job is cancelled
+                // by the next turn, the overlay must end fully transparent.
+                with(kotlinx.coroutines.NonCancellable) { turnFade.snapTo(0f) }
             }
-        } else {
-            turnJob = scope.launch { curlAnim.snapTo(0f) }
         }
     }
-    val pageStep = if (isDualPage) 2 else 1
-    val goNextPage = {
-        if (pagedReflow) {
-            if (subPage + pageStep < subPageCount) {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                subPage += pageStep
+    fun turnTo(target: Int, forward: Boolean) {
+        // Idempotent and never locked: the page changes immediately, the
+        // fade is decoration. Rapid taps each move one spread.
+        slideOffsetX = 0f
+        slideOffsetY = 0f
+        if (target == currentPage) return
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        onPageChange(target)
+        playTurnFade()
+    }
+    // Step by visible reflow columns: compare shows one column even in a
+    // wide window (stepping 2 skipped every other screen).
+    val pageStep = if (isDualPage && effectiveMode != ReadingMode.COMPARE) 2 else 1
+    val continuousReflow = effectiveMode != ReadingMode.ORIGINAL && typography.continuousScroll
+    fun scrollContinuous(forward: Boolean) {
+        scope.launch {
+            val viewport = continuousListState.layoutInfo.viewportEndOffset -
+                continuousListState.layoutInfo.viewportStartOffset
+            if (viewport > 0) {
+                continuousListState.animateScrollBy(
+                    (if (forward) 1f else -1f) * viewport * 0.9f
+                )
             }
-        } else {
-            turnTo(SpreadLayoutCalculator.nextSpreadStart(spread, totalPages, isDualPage), forward = true)
+        }
+    }
+    val goNextPage = {
+        slideOffsetX = 0f
+        slideOffsetY = 0f
+        val currentSubPage = subPage.coerceIn(0, (subPageCount - 1).coerceAtLeast(0))
+        when {
+            continuousReflow -> scrollContinuous(forward = true)
+            pagedReflow -> {
+                if (currentSubPage + pageStep < subPageCount) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    subPage = currentSubPage + pageStep
+                    playTurnFade()
+                } else {
+                    subPage = currentSubPage
+                }
+            }
+            else -> turnTo(
+                SpreadLayoutCalculator.nextSpreadStart(spread, totalPages, isDualPage),
+                forward = true
+            )
         }
     }
     val goPrevPage = {
-        if (pagedReflow) {
-            if (subPage > 0) {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                subPage = (subPage - pageStep).coerceAtLeast(0)
+        slideOffsetX = 0f
+        slideOffsetY = 0f
+        val currentSubPage = subPage.coerceIn(0, (subPageCount - 1).coerceAtLeast(0))
+        when {
+            continuousReflow -> scrollContinuous(forward = false)
+            pagedReflow -> {
+                if (currentSubPage > 0) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    subPage = (currentSubPage - pageStep).coerceAtLeast(0)
+                    playTurnFade()
+                } else {
+                    subPage = currentSubPage
+                }
             }
-        } else {
-            turnTo(SpreadLayoutCalculator.prevSpreadStart(spread, isDualPage), forward = false)
+            else -> turnTo(
+                SpreadLayoutCalculator.prevSpreadStart(spread, isDualPage),
+                forward = false
+            )
         }
     }
+    // Gesture detectors key only on direction; updated-state delegates keep
+    // their callbacks fresh without restarting detectors on every page.
+    val goNextState by rememberUpdatedState(goNextPage)
+    val goPrevState by rememberUpdatedState(goPrevPage)
+    val showChromeState by rememberUpdatedState(showChrome)
+    // While the original page is zoomed, drags belong to pan/zoom, not
+    // page turning. Continuous scroll owns vertical drags.
+    var originalZoomed by remember { mutableStateOf(false) }
+    val dragTurnEnabled = !originalZoomed &&
+        !(typography.continuousScroll && typography.verticalPageTurn)
     LaunchedEffect(turnSignal) {
         if (turnSignal != 0) {
             if (turnForward) goNextPage() else goPrevPage()
@@ -362,7 +465,7 @@ fun ReaderScreen(
     val jumpToPage = { page: Int ->
         if (pagedReflow && pageSources.isNotEmpty()) {
             val index = pageSources.indexOfFirst { it >= page }
-            if (index >= 0) subPage = if (isDualPage) index / 2 * 2 else index
+            if (index >= 0) subPage = if (pageStep == 2) index / 2 * 2 else index
         }
         onPageChange(page)
     }
@@ -370,49 +473,79 @@ fun ReaderScreen(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(backgroundPreset.bgColor)
+            .background(effectiveBgColor)
             .clipToBounds()
-            .pointerInput(currentPage, totalPages, isDualPage, pageTurnMode, subPage, subPageCount, pagedReflow) {
+            .pointerInput(typography.verticalPageTurn) {
                 detectTapGestures { offset ->
-                    val width = size.width.toFloat().coerceAtLeast(1f)
-                    when {
-                        offset.x < width * 0.28f -> goPrevPage()
-                        offset.x > width * 0.72f -> goNextPage()
-                        else -> showChrome = !showChrome
+                    if (typography.verticalPageTurn) {
+                        val height = size.height.toFloat().coerceAtLeast(1f)
+                        when {
+                            offset.y < height * 0.28f -> goPrevState()
+                            offset.y > height * 0.72f -> goNextState()
+                            else -> showChrome = !showChromeState
+                        }
+                    } else {
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        when {
+                            offset.x < width * 0.28f -> goPrevState()
+                            offset.x > width * 0.72f -> goNextState()
+                            else -> showChrome = !showChromeState
+                        }
                     }
                 }
             }
-            .pointerInput(currentPage, totalPages, isDualPage, pageTurnMode, subPage, subPageCount, pagedReflow) {
-                var totalDrag = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { totalDrag = 0f },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        totalDrag += dragAmount
-                        val w = size.width.toFloat().coerceAtLeast(1f)
-                        if (pageTurnMode == PageTurnMode.CURL_3D) {
-                            curlIsForward = totalDrag < 0f
-                            val p = (abs(totalDrag) / (w * 0.65f)).coerceIn(0f, 0.95f)
-                            turnJob?.cancel()
-                            scope.launch { curlAnim.snapTo(p) }
-                        } else if (pageTurnMode == PageTurnMode.SLIDE) {
-                            slideOffsetX = totalDrag
-                        }
-                    },
-                    onDragEnd = {
-                        slideOffsetX = 0f
-                        when {
-                            totalDrag < -70f -> goNextPage()
-                            totalDrag > 70f -> goPrevPage()
-                            else -> scope.launch { curlAnim.animateTo(0f, AppleMotion.settle) }
-                        }
-                    },
-                    onDragCancel = {
-                        slideOffsetX = 0f
-                        scope.launch { curlAnim.animateTo(0f, AppleMotion.settle) }
+            .then(
+                if (!dragTurnEnabled) Modifier else Modifier.pointerInput(
+                    typography.verticalPageTurn, typography.continuousScroll
+                ) {
+                    var totalDrag = 0f
+                    if (typography.verticalPageTurn) {
+                        detectVerticalDragGestures(
+                            onDragStart = { totalDrag = 0f },
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                totalDrag += dragAmount
+                                slideOffsetY = totalDrag * 0.35f
+                            },
+                            onDragEnd = {
+                                val drag = totalDrag
+                                slideOffsetX = 0f
+                                slideOffsetY = 0f
+                                when {
+                                    drag < -70f -> goNextState()
+                                    drag > 70f -> goPrevState()
+                                }
+                            },
+                            onDragCancel = {
+                                slideOffsetX = 0f
+                                slideOffsetY = 0f
+                            }
+                        )
+                    } else {
+                        detectHorizontalDragGestures(
+                            onDragStart = { totalDrag = 0f },
+                            onHorizontalDrag = { change, dragAmount ->
+                                change.consume()
+                                totalDrag += dragAmount
+                                slideOffsetX = totalDrag * 0.35f
+                            },
+                            onDragEnd = {
+                                val drag = totalDrag
+                                slideOffsetX = 0f
+                                slideOffsetY = 0f
+                                when {
+                                    drag < -70f -> goNextState()
+                                    drag > 70f -> goPrevState()
+                                }
+                            },
+                            onDragCancel = {
+                                slideOffsetX = 0f
+                                slideOffsetY = 0f
+                            }
+                        )
                     }
-                )
-            }
+                }
+            )
     ) {
         // Auto-paginate the whole book into screen pages that fit exactly,
         // regardless of the original PDF page boundaries. Overflow moves to
@@ -442,9 +575,16 @@ fun ReaderScreen(
                 }.toMap()
             }
         }
+        // Key only on fields that change layout: background colour,
+        // text colour and turn direction must not repaginate the book.
         val pagination by produceState(
             initialValue = Pagination(emptyList(), emptyList()),
-            editableParagraphs, typography, maxWidth, maxHeight, isDualPage, pagedReflow, imageHeights
+            editableParagraphs, maxWidth, maxHeight, isDualPage, pagedReflow, imageHeights,
+            typography.fontSizeSp, typography.fontFamily, typography.fontWeight,
+            typography.lineHeightMultiplier, typography.paragraphSpacingDp,
+            typography.horizontalMarginDp, typography.verticalMarginDp,
+            typography.textAlign, typography.bilingualInterleave,
+            typography.smartTypesetting, typography.firstLineIndent
         ) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             if (!pagedReflow || editableParagraphs.isEmpty()) {
@@ -470,46 +610,55 @@ fun ReaderScreen(
                 val blocks = buildDisplayBlocks(
                     editableParagraphs,
                     typography.bilingualInterleave,
-                    typography.smartTypesetting
-                )
+                    typography.smartTypesetting,
+                    typography.firstLineIndent
+                ) { isActive }
                 Pagination(
                     leftPages = paginateBlocksEstimated(
                         blocks, textWidthDp, textHeightDp, typography, density.fontScale,
                         imageHeights
-                    ),
+                    ) { isActive },
                     rightPages = emptyList()
                 )
             }
             }
         }
-        SideEffect {
+        // Only recompute when pagination itself changes; the old SideEffect
+        // rebuilt the whole page-source list on every recomposition/frame.
+        LaunchedEffect(pagination, pagedReflow) {
             subPageCount = if (pagedReflow) maxOf(pagination.leftPages.size, 1) else 1
             pageSources = pagination.leftPages.map { page ->
-                page.firstOrNull()?.pageIndex ?: currentPage
-            }
-        }
-        var locatorRestored by remember { mutableStateOf(false) }
-        LaunchedEffect(pagination, initialLocatorId) {
-            if (!locatorRestored && initialLocatorId != null && pagination.leftPages.isNotEmpty()) {
-                val index = pagination.leftPages.indexOfFirst { page ->
-                    page.any { it.id == initialLocatorId }
-                }
-                if (index >= 0) {
-                    subPage = if (isDualPage) index / 2 * 2 else index
-                    locatorRestored = true
-                }
+                page.firstOrNull()?.pageIndex ?: 0
             }
         }
         LaunchedEffect(subPage, pagination) {
             val first = pagination.leftPages.getOrNull(subPage)?.firstOrNull()
-            if (first != null) onLocatorChange(first.id, first.pageIndex)
+            if (first != null) {
+                anchorBlockId = first.id
+                onLocatorChange(first.id, first.pageIndex)
+            }
         }
+        // Repagination (rotation, font, margins, image heights) returns to
+        // the anchor block. The old effect unconditionally jumped to the
+        // first screen of the current source page, losing the exact place
+        // and overriding locator restore.
         LaunchedEffect(pagination) {
             if (pagedReflow && pagination.leftPages.isNotEmpty()) {
-                val index = pagination.leftPages.indexOfFirst { page ->
-                    page.any { it.pageIndex >= currentPage }
+                val anchor = anchorBlockId
+                val anchorIndex = if (anchor == null) -1 else
+                    pagination.leftPages.indexOfFirst { page ->
+                        page.any { it.id == anchor }
+                    }
+                val index = if (anchorIndex >= 0) anchorIndex else
+                    pagination.leftPages.indexOfFirst { page ->
+                        page.any { it.pageIndex >= currentPage }
+                    }
+                if (index >= 0) {
+                    subPage = (if (pageStep == 2) index / 2 * 2 else index)
+                        .coerceIn(0, pagination.leftPages.lastIndex)
+                } else {
+                    subPage = subPage.coerceIn(0, pagination.leftPages.lastIndex)
                 }
-                if (index >= 0) subPage = if (isDualPage) index / 2 * 2 else index
             }
         }
         val safeSubPage = subPage.coerceIn(0, (subPageCount - 1).coerceAtLeast(0))
@@ -518,8 +667,14 @@ fun ReaderScreen(
         }
         fun chapterTitleFor(blocks: List<DisplayBlock>): String {
             val page = blocks.firstOrNull()?.pageIndex ?: currentPage
-            return chapterHeadings.lastOrNull { it.pageIndex <= page }?.text?.trim()
-                ?: bookTitle
+            // Headings are in book order; binary-search instead of scanning
+            // every heading on each recomposition (twice in dual-page).
+            val found = chapterHeadings.binarySearchBy(page) { it.pageIndex }
+            var insertion = if (found >= 0) found + 1 else -found - 1
+            while (insertion < chapterHeadings.size &&
+                chapterHeadings[insertion].pageIndex <= page
+            ) insertion++
+            return chapterHeadings.getOrNull(insertion - 1)?.text?.trim() ?: bookTitle
         }
 
         CompositionLocalProvider(LocalTextToolbar provides selectionToolbar) {
@@ -528,7 +683,7 @@ fun ReaderScreen(
             ReadingMode.ORIGINAL -> {
                 val effectiveTextColor = if (typography.textColorArgb != 0L) {
                     Color(typography.textColorArgb)
-                } else backgroundPreset.textColor
+                } else effectiveBgTextColor
                 val shaderMode = if (backgroundPreset.shaderMode == 0 && typography.textColorArgb != 0L) {
                     1
                 } else backgroundPreset.shaderMode
@@ -541,15 +696,20 @@ fun ReaderScreen(
                         )
                     }
                 }
-                val colorEffect = remember(backgroundPreset, effectiveTextColor, shaderMode, scaledRects) {
-                    PageColorShader.createRenderEffect(
+                val colorEffect = remember(
+                    backgroundPreset, effectiveBgColor, effectiveTextColor,
+                    shaderMode, scaledRects
+                ) {
+                    if (shaderMode == 0) null else PageColorShader.createRenderEffect(
                         mode = shaderMode,
-                        bgColor = backgroundPreset.bgColor,
+                        bgColor = effectiveBgColor,
                         textColor = effectiveTextColor,
                         imageRects = scaledRects
                     ).asComposeRenderEffect()
                 }
                 var zoomScale by remember(currentPage) { mutableStateOf(1f) }
+                LaunchedEffect(zoomScale) { originalZoomed = zoomScale > 1.01f }
+                DisposableEffect(Unit) { onDispose { originalZoomed = false } }
                 var zoomOffset by remember(currentPage) {
                     mutableStateOf(androidx.compose.ui.geometry.Offset.Zero)
                 }
@@ -568,7 +728,7 @@ fun ReaderScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .offset { IntOffset(slideOffsetX.roundToInt(), 0) }
+                        .offset { IntOffset(slideOffsetX.roundToInt(), slideOffsetY.roundToInt()) }
                         .padding(horizontal = 24.dp, vertical = 16.dp)
                         .onSizeChanged { rowSize = it }
                         .transformable(transformState)
@@ -618,7 +778,7 @@ fun ReaderScreen(
                     Box(
                         modifier = Modifier.fillMaxHeight().width(0.5.dp)
                             .padding(vertical = 24.dp)
-                            .background(backgroundPreset.textColor.copy(alpha = 0.12f))
+                            .background(effectiveBgTextColor.copy(alpha = 0.12f))
                     )
                     if (editableParagraphs.isEmpty()) {
                         Box(
@@ -626,7 +786,7 @@ fun ReaderScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("尚未生成可编辑重排", style = AppleType.title3, color = backgroundPreset.textColor)
+                                Text("尚未生成可编辑重排", style = AppleType.title3, color = effectiveBgTextColor)
                                 Spacer(Modifier.height(16.dp))
                                 PrimaryPillButton(
                                     label = if (isConverting) convertProgressText else "整书识别并重排",
@@ -673,12 +833,12 @@ fun ReaderScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.padding(horizontal = 40.dp)
                         ) {
-                            Text("尚未生成可编辑重排", style = AppleType.title3, color = backgroundPreset.textColor)
+                            Text("尚未生成可编辑重排", style = AppleType.title3, color = effectiveBgTextColor)
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 "整书识别后，文字会按平板宽度重新排版，\n像电子书一样阅读，可换字体、主题和字号。",
                                 style = AppleType.body,
-                                color = backgroundPreset.textColor.copy(alpha = 0.6f),
+                                color = effectiveBgTextColor.copy(alpha = 0.6f),
                                 textAlign = TextAlign.Center
                             )
                             Spacer(Modifier.height(24.dp))
@@ -694,7 +854,7 @@ fun ReaderScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .offset { IntOffset(slideOffsetX.roundToInt(), 0) }
+                            .offset { IntOffset(slideOffsetX.roundToInt(), slideOffsetY.roundToInt()) }
                             .padding(horizontal = 28.dp, vertical = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(24.dp)
                     ) {
@@ -715,7 +875,7 @@ fun ReaderScreen(
                                 .fillMaxHeight()
                                 .width(0.5.dp)
                                 .padding(vertical = 24.dp)
-                                .background(backgroundPreset.textColor.copy(alpha = 0.12f))
+                                .background(effectiveBgTextColor.copy(alpha = 0.12f))
                         )
                         ReflowPageColumn(
                             pageIndex = safeSubPage + 1,
@@ -731,11 +891,17 @@ fun ReaderScreen(
                         )
                     }
                 } else if (typography.continuousScroll) {
-                    val blocks = remember(editableParagraphs, typography.bilingualInterleave) {
-                        buildDisplayBlocks(editableParagraphs, typography.bilingualInterleave, typography.smartTypesetting)
+                    val blocks = remember(
+                        editableParagraphs, typography.bilingualInterleave,
+                        typography.smartTypesetting, typography.firstLineIndent
+                    ) {
+                        buildDisplayBlocks(
+                            editableParagraphs, typography.bilingualInterleave,
+                            typography.smartTypesetting, typography.firstLineIndent
+                        )
                     }
                     Box(
-                        modifier = Modifier.fillMaxSize().offset { IntOffset(slideOffsetX.roundToInt(), 0) },
+                        modifier = Modifier.fillMaxSize().offset { IntOffset(slideOffsetX.roundToInt(), slideOffsetY.roundToInt()) },
                         contentAlignment = Alignment.TopCenter
                     ) {
                         ReflowPageColumn(
@@ -745,6 +911,7 @@ fun ReaderScreen(
                             fontFamily = readingFont,
                             backgroundPreset = backgroundPreset,
                             scrollable = true,
+                            listState = continuousListState,
                             highlights = highlights,
                             headerText = chapterTitleFor(pagination.leftPages.getOrElse(safeSubPage) { emptyList() }),
                             imageBaseDir = imageBaseDir,
@@ -753,7 +920,7 @@ fun ReaderScreen(
                     }
                 } else {
                     Box(
-                        modifier = Modifier.fillMaxSize().offset { IntOffset(slideOffsetX.roundToInt(), 0) },
+                        modifier = Modifier.fillMaxSize().offset { IntOffset(slideOffsetX.roundToInt(), slideOffsetY.roundToInt()) },
                         contentAlignment = Alignment.TopCenter
                     ) {
                         ReflowPageColumn(
@@ -773,11 +940,12 @@ fun ReaderScreen(
             }
         }
 
-        if (pageTurnMode == PageTurnMode.CURL_3D) {
-            BookCurlOverlay(
-                progress = curlAnim.value,
-                isForward = curlIsForward,
-                paperColor = backgroundPreset.bgColor
+        if (pageTurnMode == PageTurnMode.FADE) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = turnFade.value }
+                    .background(effectiveBgColor)
             )
         }
 
@@ -847,22 +1015,38 @@ fun ReaderScreen(
             enter = fadeIn(AppleMotion.chrome) + slideInVertically(AppleMotion.chromeOffset) { -it / 2 },
             exit = fadeOut(AppleMotion.chrome) + slideOutVertically(AppleMotion.chromeOffset) { -it / 2 }
         ) {
-            Box(
+            val compactChrome = maxWidth < 760.dp
+            val chromeButtonSize = if (compactChrome) 40.dp else AppleLayout.minTouchTarget
+            // Reserve the real button-cluster width on BOTH sides. Equal
+            // side weights keep the title centre on the bar centre, while
+            // the reserve stops the four-button cluster overflowing into
+            // the title in portrait/floating windows. In compact widths
+            // the duplicate palette button is hidden (Aa opens the same
+            // sheet with background first), leaving three buttons.
+            val sideReserve = if (compactChrome) 120f else 176f
+            val barContentWidth = (minOf(maxWidth.value, 1120f) - 48f).coerceAtLeast(240f)
+            val titleWeight = (barContentWidth - sideReserve * 2f).coerceAtLeast(72f)
+            Row(
                 modifier = Modifier
                     .statusBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .widthIn(max = 820.dp)
+                    .widthIn(max = 1120.dp)
                     .fillMaxWidth()
                     .clip(AppleLayout.chromeRadius)
                     .background(palette.chrome)
                     .border(0.5.dp, palette.separator, AppleLayout.chromeRadius)
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
-                    modifier = Modifier.align(Alignment.CenterStart),
+                    modifier = Modifier.weight(sideReserve),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ChromeIconButton(Icons.AutoMirrored.Filled.ArrowBack, "返回书架", palette, onBack)
+                    ChromeIconButton(Icons.AutoMirrored.Filled.ArrowBack, "返回书架", palette, chromeButtonSize, onBack)
                 }
                 Text(
                     bookTitle,
@@ -872,17 +1056,20 @@ fun ReaderScreen(
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 150.dp)
+                        .weight(titleWeight)
+                        .padding(horizontal = 8.dp)
                 )
                 Row(
-                    modifier = Modifier.align(Alignment.CenterEnd),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.weight(sideReserve),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End
                 ) {
-                    ChromeIconButton(Icons.Default.Palette, "背景颜色", palette) { showAaSheet = true }
-                    ChromeIconButton(Icons.AutoMirrored.Filled.List, "目录与书签", palette) { showTocSheet = true }
-                    ChromeIconButton(Icons.Default.FormatSize, "排版与阅读设置", palette) { showAaSheet = true }
-                    ChromeIconButton(Icons.Default.MoreVert, "更多", palette) { showMoreMenu = true }
+                    if (!compactChrome) {
+                        ChromeIconButton(Icons.Default.Palette, "背景颜色", palette, chromeButtonSize) { showAaSheet = true }
+                    }
+                    ChromeIconButton(Icons.AutoMirrored.Filled.List, "目录与书签", palette, chromeButtonSize) { showTocSheet = true }
+                    ChromeIconButton(Icons.Default.FormatSize, "排版与阅读设置", palette, chromeButtonSize) { showAaSheet = true }
+                    ChromeIconButton(Icons.Default.MoreVert, "更多", palette, chromeButtonSize) { showMoreMenu = true }
                 }
             }
         }
@@ -904,16 +1091,20 @@ fun ReaderScreen(
                 modifier = Modifier
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .widthIn(max = 820.dp)
+                    .widthIn(max = 1120.dp)
                     .fillMaxWidth()
                     .clip(AppleLayout.chromeRadius)
                     .background(palette.chrome)
                     .border(0.5.dp, palette.separator, AppleLayout.chromeRadius)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChromeIconButton(Icons.Default.ChevronLeft, "上一页", palette, goPrevPage)
+                    ChromeIconButton(Icons.Default.ChevronLeft, "上一页", palette, onClick = goPrevPage)
                     Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             if (pagedReflow)
@@ -927,7 +1118,15 @@ fun ReaderScreen(
                             value = if (pagedReflow) safeSubPage.toFloat() else currentPage.toFloat(),
                             onValueChange = { value ->
                                 if (pagedReflow) {
-                                    subPage = value.toInt().coerceIn(0, (subPageCount - 1).coerceAtLeast(0))
+                                    val raw = value.toInt()
+                                        .coerceIn(0, (subPageCount - 1).coerceAtLeast(0))
+                                    // Snap to spread starts so dual-page
+                                    // parity can never drift odd.
+                                    subPage = if (pageStep == 2) {
+                                        (raw / 2 * 2).coerceAtMost(
+                                            (subPageCount - 1).coerceAtLeast(0)
+                                        )
+                                    } else raw
                                 } else {
                                     jumpToPage(value.toInt().coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
                                 }
@@ -944,7 +1143,7 @@ fun ReaderScreen(
                             modifier = Modifier.fillMaxWidth().height(28.dp)
                         )
                     }
-                    ChromeIconButton(Icons.Default.ChevronRight, "下一页", palette, goNextPage)
+                    ChromeIconButton(Icons.Default.ChevronRight, "下一页", palette, onClick = goNextPage)
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1167,7 +1366,7 @@ fun ReaderScreen(
             dragHandle = { SheetGrabber(palette) }
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth().widthIn(max = 680.dp)
+                modifier = Modifier.widthIn(max = 680.dp).fillMaxWidth()
                     .align(Alignment.CenterHorizontally)
                     .padding(horizontal = 20.dp).padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -1230,7 +1429,7 @@ fun ReaderScreen(
             dragHandle = { SheetGrabber(palette) }
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth().widthIn(max = 680.dp)
+                modifier = Modifier.widthIn(max = 680.dp).fillMaxWidth()
                     .align(Alignment.CenterHorizontally)
                     .padding(horizontal = 20.dp).padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -1313,6 +1512,69 @@ fun ReaderScreen(
                                 palette = palette,
                                 onClick = { onBackgroundChange(preset) }
                             )
+                        }
+                        ThemeSwatch(
+                            preset = BackgroundPreset.CUSTOM,
+                            selected = backgroundPreset == BackgroundPreset.CUSTOM,
+                            palette = palette,
+                            onClick = {
+                                if (typography.customBackgroundArgb == 0L) {
+                                    onTypographyChange(
+                                        typography.copy(customBackgroundArgb = 0xFFF7F0DF)
+                                    )
+                                }
+                                onBackgroundChange(BackgroundPreset.CUSTOM)
+                            }
+                        )
+                    }
+                    if (backgroundPreset == BackgroundPreset.CUSTOM) {
+                        Hairline(palette)
+                        val custom = Color(
+                            if (typography.customBackgroundArgb != 0L) {
+                                typography.customBackgroundArgb
+                            } else 0xFFF7F0DF
+                        )
+                        fun setChannel(r: Float, g: Float, b: Float) {
+                            val argb = (0xFFL shl 24) or
+                                ((r * 255).toInt().coerceIn(0, 255).toLong() shl 16) or
+                                ((g * 255).toInt().coerceIn(0, 255).toLong() shl 8) or
+                                (b * 255).toInt().coerceIn(0, 255).toLong()
+                            onTypographyChange(typography.copy(customBackgroundArgb = argb))
+                        }
+                        Column(
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(44.dp).clip(CircleShape)
+                                        .background(custom)
+                                        .border(0.5.dp, palette.separator, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("Aa", style = AppleType.callout, color = effectiveBgTextColor)
+                                }
+                                Text(
+                                    "自定义背景 #" + "%06X".format(
+                                        typography.customBackgroundArgb and 0xFFFFFF
+                                    ) + " · 同步所有格式与页面",
+                                    style = AppleType.footnote,
+                                    color = palette.secondaryLabel
+                                )
+                            }
+                            SliderRow("红", "${(custom.red * 255).toInt()}", custom.red, 0f..1f, palette) {
+                                setChannel(it, custom.green, custom.blue)
+                            }
+                            SliderRow("绿", "${(custom.green * 255).toInt()}", custom.green, 0f..1f, palette) {
+                                setChannel(custom.red, it, custom.blue)
+                            }
+                            SliderRow("蓝", "${(custom.blue * 255).toInt()}", custom.blue, 0f..1f, palette) {
+                                setChannel(custom.red, custom.green, it)
+                            }
                         }
                     }
                 }
@@ -1504,7 +1766,7 @@ fun ReaderScreen(
                                         modifier = Modifier
                                             .size(44.dp)
                                             .clip(CircleShape)
-                                            .background(if (argb == 0L) backgroundPreset.textColor else Color(argb))
+                                            .background(if (argb == 0L) effectiveBgTextColor else Color(argb))
                                             .border(
                                                 width = if (selected) 2.5.dp else 0.5.dp,
                                                 color = if (selected) palette.tint else palette.separator,
@@ -1553,7 +1815,8 @@ fun ReaderScreen(
                         valueText = "%.1f×".format(typography.lineHeightMultiplier),
                         value = typography.lineHeightMultiplier,
                         range = 1.2f..2.2f,
-                        palette = palette
+                        palette = palette,
+                        commitOnFinish = true
                     ) { onTypographyChange(typography.copy(lineHeightMultiplier = it)) }
                     Hairline(palette)
                     SliderRow(
@@ -1561,16 +1824,33 @@ fun ReaderScreen(
                         valueText = "${typography.paragraphSpacingDp.toInt()}",
                         value = typography.paragraphSpacingDp,
                         range = 0f..32f,
-                        palette = palette
+                        palette = palette,
+                        commitOnFinish = true
                     ) { onTypographyChange(typography.copy(paragraphSpacingDp = it)) }
                     Hairline(palette)
                     SliderRow(
-                        label = "页边距",
+                        label = "左右边距",
                         valueText = "${typography.horizontalMarginDp.toInt()}",
                         value = typography.horizontalMarginDp,
                         range = 12f..72f,
-                        palette = palette
+                        palette = palette,
+                        commitOnFinish = true
                     ) { onTypographyChange(typography.copy(horizontalMarginDp = it)) }
+                    Hairline(palette)
+                    SliderRow(
+                        label = "上下边距",
+                        valueText = "${typography.verticalMarginDp.toInt()}",
+                        value = typography.verticalMarginDp,
+                        range = 8f..64f,
+                        palette = palette,
+                        commitOnFinish = true
+                    ) { onTypographyChange(typography.copy(verticalMarginDp = it)) }
+                    Hairline(palette)
+                    SettingsRow(label = "首行缩进", palette = palette) {
+                        AppleSwitch(checked = typography.firstLineIndent, palette = palette) { checked ->
+                            onTypographyChange(typography.copy(firstLineIndent = checked))
+                        }
+                    }
                     Hairline(palette)
                     SettingsRow(label = "两端对齐", palette = palette) {
                         AppleSwitch(
@@ -1585,10 +1865,26 @@ fun ReaderScreen(
                         }
                     }
                     Hairline(palette)
-                    SettingsRow(label = "连续滚动", palette = palette) {
-                        AppleSwitch(checked = typography.continuousScroll, palette = palette) { checked ->
-                            onTypographyChange(typography.copy(continuousScroll = checked))
-                        }
+                    SettingsRow(label = "阅读方式", palette = palette) {
+                        Text(
+                            "连续滑动",
+                            style = if (typography.continuousScroll) {
+                                AppleType.body.copy(fontWeight = FontWeight.Medium)
+                            } else AppleType.body,
+                            color = if (typography.continuousScroll) {
+                                Color(0xFF0A84FF)
+                            } else palette.label,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    onTypographyChange(
+                                        typography.copy(
+                                            continuousScroll = !typography.continuousScroll
+                                        )
+                                    )
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
                     }
                     Hairline(palette)
                     SettingsRow(label = "中英对照", palette = palette) {
@@ -1604,22 +1900,7 @@ fun ReaderScreen(
                     }
                 }
 
-                SettingsSection(title = "页面", palette = palette) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        BackgroundPreset.entries.filter { it != BackgroundPreset.CUSTOM }.forEach { preset ->
-                            ThemeSwatch(
-                                preset = preset,
-                                selected = backgroundPreset == preset,
-                                palette = palette,
-                                onClick = { onBackgroundChange(preset) }
-                            )
-                        }
-                    }
-                    Hairline(palette)
+                SettingsSection(title = "布局层（单页 / 双页）", palette = palette) {
                     SliderRow(
                         label = "亮度",
                         valueText = "${(brightness * 100).toInt()}%",
@@ -1636,11 +1917,29 @@ fun ReaderScreen(
                     }
                     Hairline(palette)
                     SettingsRow(label = "双页对开", palette = palette) {
-                        AppleSwitch(checked = isDualPage, palette = palette) { dualPageOverride = it }
+                        AppleSwitch(checked = isDualPage, palette = palette) { onDualPageOverrideChange(it) }
                     }
                 }
 
                 SettingsSection(title = "翻页", palette = palette) {
+                    SettingsRow(label = "翻页方向", palette = palette) {
+                        Text(
+                            if (typography.verticalPageTurn) "上下翻" else "左右翻",
+                            style = AppleType.body.copy(fontWeight = FontWeight.Medium),
+                            color = Color(0xFF0A84FF),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    onTypographyChange(
+                                        typography.copy(
+                                            verticalPageTurn = !typography.verticalPageTurn
+                                        )
+                                    )
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                    Hairline(palette)
                     SettingsRow(label = "翻页方式", palette = palette) {
                         AppleSegmentedControl(
                             options = PageTurnMode.entries.map { it.label },
@@ -1788,10 +2087,23 @@ fun ReaderScreen(
 
     if (showSearchSheet) {
         var query by remember { mutableStateOf("") }
-        val results = remember(query, editableParagraphs) {
+        // Whole-book scan off the main thread, debounced per keystroke;
+        // produceState cancellation drops superseded queries.
+        val results by produceState(
+            initialValue = emptyList<EditableParagraph>(),
+            query, editableParagraphs
+        ) {
             val q = query.trim()
-            if (q.isEmpty()) emptyList()
-            else editableParagraphs.filter { it.text.contains(q, ignoreCase = true) }.take(100)
+            if (q.isEmpty()) {
+                value = emptyList()
+            } else {
+                kotlinx.coroutines.delay(180)
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    editableParagraphs
+                        .filter { it.text.contains(q, ignoreCase = true) }
+                        .take(100)
+                }
+            }
         }
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -1918,7 +2230,13 @@ private fun SheetEmptyText(text: String, palette: ApplePalette) {
 }
 
 @Composable
-private fun ChromeIconButton(icon: ImageVector, description: String, palette: ApplePalette, onClick: () -> Unit) {
+private fun ChromeIconButton(
+    icon: ImageVector,
+    description: String,
+    palette: ApplePalette,
+    size: androidx.compose.ui.unit.Dp = AppleLayout.minTouchTarget,
+    onClick: () -> Unit
+) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -1928,7 +2246,7 @@ private fun ChromeIconButton(icon: ImageVector, description: String, palette: Ap
     )
     Box(
         modifier = Modifier
-            .size(AppleLayout.minTouchTarget)
+            .size(size)
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(CircleShape)
             .background(if (pressed) palette.fill else Color.Transparent)
@@ -2023,17 +2341,30 @@ private fun SliderRow(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     palette: ApplePalette,
+    commitOnFinish: Boolean = false,
     onValueChange: (Float) -> Unit
 ) {
+    // Typography sliders would otherwise repaginate the whole book on
+    // every tick. With commitOnFinish the thumb previews locally and the
+    // value (hence repagination) commits once, on release.
+    var preview by remember(value) { mutableStateOf<Float?>(null) }
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(label, style = AppleType.body, color = palette.label, modifier = Modifier.width(52.dp))
+        Text(label, style = AppleType.body, color = palette.label, modifier = Modifier.width(64.dp))
         Slider(
-            value = value,
-            onValueChange = onValueChange,
+            value = preview ?: value,
+            onValueChange = { next ->
+                if (commitOnFinish) preview = next else onValueChange(next)
+            },
+            onValueChangeFinished = {
+                if (commitOnFinish) {
+                    preview?.let(onValueChange)
+                    preview = null
+                }
+            },
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = palette.card,
@@ -2202,7 +2533,8 @@ private fun ReflowPageColumn(
     highlights: List<HighlightEntity> = emptyList(),
     headerText: String? = null,
     imageBaseDir: String? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    listState: LazyListState? = null
 ) {
     val align = when (typography.textAlign) {
         ReaderTextAlign.LEFT -> TextAlign.Start
@@ -2215,8 +2547,15 @@ private fun ReflowPageColumn(
         ReaderFontWeight.SEMIBOLD -> FontWeight.SemiBold
         ReaderFontWeight.BOLD -> FontWeight.Bold
     }
-    val textColor = if (typography.textColorArgb != 0L) Color(typography.textColorArgb)
-        else backgroundPreset.textColor
+    val textColor = if (typography.textColorArgb != 0L) {
+        Color(typography.textColorArgb)
+    } else if (backgroundPreset == BackgroundPreset.CUSTOM &&
+        typography.customBackgroundArgb != 0L
+    ) {
+        val c = Color(typography.customBackgroundArgb)
+        val luminance = 0.299f * c.red + 0.587f * c.green + 0.114f * c.blue
+        if (luminance < 0.5f) Color(0xFFF5F5F5) else Color(0xFF1A1A1A)
+    } else backgroundPreset.textColor
 
     @Composable
     fun BlockText(block: DisplayBlock) {
@@ -2235,7 +2574,7 @@ private fun ReflowPageColumn(
                             .apply { inJustDecodeBounds = true }
                         android.graphics.BitmapFactory.decodeFile(path, bounds)
                         var sample = 1
-                        while (bounds.outWidth / sample > 1600) sample *= 2
+                        while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 2400) sample *= 2
                         android.graphics.BitmapFactory.decodeFile(
                             path,
                             android.graphics.BitmapFactory.Options()
@@ -2261,8 +2600,11 @@ private fun ReflowPageColumn(
         }
         val isHeading = block.headingLevel > 0
         val formatted = if (block.indent && !isHeading) "　　" + block.text.trimStart() else block.text
+        val annotated = remember(formatted, highlights) {
+            annotatedWithHighlights(formatted, highlights)
+        }
         Text(
-            text = annotatedWithHighlights(formatted, highlights),
+            text = annotated,
             color = if (block.isChineseSentence) textColor.copy(alpha = 0.74f) else textColor,
             fontFamily = fontFamily,
             fontWeight = if (isHeading) FontWeight.Bold else bodyWeight,
@@ -2299,6 +2641,7 @@ private fun ReflowPageColumn(
         }
         if (scrollable) {
             LazyColumn(
+                state = listState ?: rememberLazyListState(),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(
                     horizontal = typography.horizontalMarginDp.dp,

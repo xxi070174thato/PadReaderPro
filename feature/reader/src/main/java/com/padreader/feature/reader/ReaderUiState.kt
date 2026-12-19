@@ -14,7 +14,7 @@ data class ReaderUiState(
     val readingMode: ReadingMode = ReadingMode.ORIGINAL,
     val typography: ReflowTypographyConfig = ReflowTypographyConfig(),
     val background: BackgroundPreset = BackgroundPreset.PURE_WHITE,
-    val pageTurnMode: PageTurnMode = PageTurnMode.CURL_3D,
+    val pageTurnMode: PageTurnMode = PageTurnMode.FADE,
     val chromeVisible: Boolean = true,
     val isConverting: Boolean = false,
     val convertProgress: String = ""

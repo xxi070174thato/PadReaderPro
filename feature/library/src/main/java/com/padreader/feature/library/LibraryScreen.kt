@@ -39,6 +39,8 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ViewList
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.TextButton
@@ -448,33 +450,51 @@ fun LibraryScreen(
         }
     }
 
-    // Long-press menu: rename / custom cover / reset cover.
+    // Long-press menu (HarmonyOS HIG parity): 52dp rows, hairline
+    // separators, destructive delete in red separated at the bottom.
     menuBook?.let { book ->
         AlertDialog(
             onDismissRequest = { menuBook = null },
             title = { Text(book.title, style = AppleType.headline, color = palette.label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             text = {
                 Column {
-                    listOf("重命名", "更换封面", "恢复默认封面", "加入书单", "删除书籍").forEach { label ->
+                    listOf("重命名", "更换封面", "恢复默认封面", "加入书单").forEachIndexed { index, label ->
+                        if (index > 0) HorizontalDivider(color = palette.separator, thickness = 0.5.dp)
                         Text(
                             label,
                             style = AppleType.body,
-                            color = palette.tint,
+                            color = palette.label,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 52.dp)
                                 .clickable {
                                     menuBook = null
                                     when (label) {
                                         "重命名" -> { renameBook = book; renameText = book.title }
                                         "更换封面" -> { coverBook = book; coverPicker.launch("image/*") }
                                         "加入书单" -> { collectionBook = book; collectionText = book.collection }
-                                        "删除书籍" -> deleteBookTarget = book
                                         else -> { onResetCover(book); coverRefresh++ }
                                     }
                                 }
                                 .padding(vertical = 14.dp)
                         )
                     }
+                    HorizontalDivider(color = palette.separator, thickness = 0.5.dp)
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider(color = palette.separator, thickness = 0.5.dp)
+                    Text(
+                        "删除书籍",
+                        style = AppleType.body,
+                        color = Color(0xFFD32F2F),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable {
+                                menuBook = null
+                                deleteBookTarget = book
+                            }
+                            .padding(vertical = 14.dp)
+                    )
                 }
             },
             confirmButton = {
@@ -661,7 +681,7 @@ fun LibraryScreen(
             title = { Text("删除书籍", style = AppleType.headline, color = palette.label) },
             text = {
                 Text(
-                    "从书架删除《${book.title}》？阅读进度、划线、笔记和批注会一起删掉，原文件不受影响。",
+                    "删除《${book.title}》？应用内的书籍副本、阅读进度、划线、笔记、书签和缓存会一起真删；外部原文件不受影响。",
                     style = AppleType.body, color = palette.label
                 )
             },
@@ -826,7 +846,12 @@ private fun ContinueReadingCard(
             .clip(AppleLayout.cardRadius)
             .background(palette.card)
             .border(0.5.dp, palette.separator, AppleLayout.cardRadius)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(20.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(20.dp)
@@ -868,7 +893,12 @@ private fun BookCard(
     Column(
         modifier = Modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Box {
@@ -1015,15 +1045,45 @@ private fun BookCover(book: BookEntity, refreshKey: Int = 0, modifier: Modifier 
     }
 }
 
+// Covers display at ~84x118dp; decode sampled and cache in memory so
+// shelf scrolling never re-decodes full-size images.
+private val coverMemoryCache = object : android.util.LruCache<String, Bitmap>(8 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+}
+
+private fun decodeSampled(file: File, maxDim: Int = 420): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= maxDim ||
+        bounds.outHeight / (sample * 2) >= maxDim
+    ) sample *= 2
+    return BitmapFactory.decodeFile(
+        file.absolutePath,
+        BitmapFactory.Options().apply { inSampleSize = sample }
+    )
+}
+
 private fun loadBookCover(context: Context, book: BookEntity): Bitmap? {
     val custom = File(context.filesDir, "custom_covers/${book.id}.jpg")
-    if (custom.exists() && custom.length() > 0) {
-        BitmapFactory.decodeFile(custom.absolutePath)?.let { return it }
-    }
     val cacheDir = File(context.cacheDir, "book_covers").apply { mkdirs() }
     val cacheFile = File(cacheDir, "${book.id}.jpg")
-    if (cacheFile.exists() && cacheFile.length() > 0) {
-        BitmapFactory.decodeFile(cacheFile.absolutePath)?.let { return it }
+    // Stamp the key with the source file so replacing/resetting a cover
+    // can never be masked by the in-memory cache.
+    val source = when {
+        custom.exists() && custom.length() > 0 -> custom
+        cacheFile.exists() && cacheFile.length() > 0 -> cacheFile
+        else -> null
+    }
+    val cacheKey = if (source == null) book.id else
+        "${book.id}:${source.absolutePath}:${source.lastModified()}:${source.length()}"
+    coverMemoryCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
+    if (source != null) {
+        decodeSampled(source)?.let {
+            coverMemoryCache.put(cacheKey, it)
+            return it
+        }
     }
     if (book.format != "PDF") return null
     var descriptor: ParcelFileDescriptor? = null
@@ -1055,6 +1115,7 @@ private fun loadBookCover(context: Context, book: BookEntity): Bitmap? {
             if (score > 0.08f) break
         }
         best?.also { chosen ->
+            coverMemoryCache.put(cacheKey, chosen)
             runCatching {
                 FileOutputStream(cacheFile).use { out ->
                     chosen.compress(Bitmap.CompressFormat.JPEG, 88, out)

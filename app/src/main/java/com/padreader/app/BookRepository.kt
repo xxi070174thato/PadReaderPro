@@ -41,5 +41,16 @@ class BookRepository(
         File(filesDir, "imports").listFiles()
             ?.filter { it.name.startsWith(book.id + "_") }
             ?.forEach { it.delete() }
+        // True delete: the in-app imported copy and editable PDF go too.
+        // An external content:// original is the user's file outside the
+        // app sandbox and is deliberately left alone.
+        book.editablePdfPath?.let { File(it).delete() }
+        if (book.uriString.startsWith("file://")) {
+            val path = android.net.Uri.parse(book.uriString).path
+            if (path != null) {
+                val file = File(path)
+                if (file.absolutePath.startsWith(filesDir.absolutePath)) file.delete()
+            }
+        }
     }
 }
